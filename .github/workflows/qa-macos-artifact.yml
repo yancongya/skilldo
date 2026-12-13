@@ -14,6 +14,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v5
         with:
           node-version: "22"
@@ -30,7 +32,7 @@ jobs:
           set -euo pipefail
           brew install pkg-config cmake
           npm ci
-          printf '%s\n' '{"bundle":{"createUpdaterArtifacts":false}}' > "$RUNNER_TEMP/skilldo-qa.conf.json"
+          printf '%s\n' '{"bundle":{"createUpdaterArtifacts":false,"macOS":{"signingIdentity":"-"}}}' > "$RUNNER_TEMP/skilldo-qa.conf.json"
           npm run tauri:build -- --target aarch64-apple-darwin --bundles app,dmg --config "$RUNNER_TEMP/skilldo-qa.conf.json"
       - name: Verify bundle layout and retain evidence
         shell: bash
@@ -50,13 +52,15 @@ jobs:
           ditto -c -k --keepParent "$app" qa-artifacts/SkillDo-app.zip
           {
             printf 'source_sha=%s\n' "$GITHUB_SHA"
-            printf 'cli_version='
+            printf 'bundled_cli_version='
             "$cli" --version
             file "$cli"
             shasum -a 256 "$cli" qa-artifacts/*.dmg qa-artifacts/SkillDo-app.zip
-            codesign --verify --deep --strict --verbose=2 "$app" 2>&1 && echo 'codesign_check=pass' || echo 'codesign_check=not_verified'
+            codesign --verify --strict --verbose=2 "$cli"
+            codesign --verify --deep --strict --verbose=2 "$app"
+            echo 'codesign_check=pass'
             spctl --assess --type execute --verbose=2 "$app" 2>&1 && echo 'gatekeeper_check=pass' || echo 'gatekeeper_check=not_verified'
-            echo 'A QA artifact is not a production release or proof of first-launch registration.'
+            echo 'Ad-hoc signing only. This is not a notarized package or proof of installation.'
           } | tee qa-artifacts/evidence.txt
       - uses: actions/upload-artifact@v6
         with:
