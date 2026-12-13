@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.7.25] - 2026-12-13
+
 ### CLI 与同步
 - 新增统一台账，区分仅登记、已安装、已部署；扫描或登记不会移动源码或自动分发。
 - Profile 支持按 Git 提交和内容摘要恢复，新增预览、确认、回执和失败续跑。导出排除本机路径、凭据型地址和自定义安装命令；同步遇到不安全旧基线会停止。
@@ -12,7 +14,6 @@ All notable changes to this project will be documented in this file.
 ### 安装与更新
 - 发布 CLI 资产校验清单，独立 CLI 和桌面共用版本；Windows 配套 CLI 可安全等待旧进程退出、处理失败回执。Mac 配套自动换版尚未交付。
 - Mac 产物未完成 Developer ID 公证与实机验收；更新清单签名不等于 Apple 公证。剩余工作见仓库的 `docs/TODO.md`。
-
 
 ### 新增
 - 新增 `skilldo link-local --path <目录>`：把外部独立开发目录登记为技能的实时来源，中心仓库条目改为 junction/symlink 指向它；改开发目录后所有已分发的 agent 目录立刻同步，无需 `update` / `sync`。目录须含 `SKILL.md` 且在中心仓库之外，链接创建失败时拒绝静默回退 Copy
