@@ -4,7 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### 新增
+- 新增 `skilldo link-local --path <目录>`：把外部独立开发目录登记为技能的实时来源，中心仓库条目改为 junction/symlink 指向它；改开发目录后所有已分发的 agent 目录立刻同步，无需 `update` / `sync`。目录须含 `SKILL.md` 且在中心仓库之外，链接创建失败时拒绝静默回退 Copy
+- 转换已有实体副本时保留为 `.skilldo-old-link-*` 同级备份；`update --skill` 对链接型来源为空操作，不会把链接替换成过期副本；`update --all` 仍只刷新 Git 来源
+- 中英文 README 新增「外部开发目录实时链接」章节与命令表条目
+- 新增 4 项链接收编回归单测：两层链接的实时双向传播与幂等、实体副本备份、换源不删旧开发目录、拒绝中心仓库内部来源；并验证根链接下复制与内容哈希仍正确跟随
+
 ### 修复
+- `delete` 删除中心仓库条目改用只删链接的 `remove_path_any`：当来源是 `link-local` 建立的 junction 时，旧的 `remove_dir_all` 会顺着链接删掉用户的外部开发目录
 - Windows 同步链路：识别 NTFS junction 存储的 `\\?\` 目标前缀（含大小写、尾部分隔符与 `canonicalize` 兜底），`sync` / `update` 不再把健康 junction 误判为「指向别处」后删除并回灌实体副本
 - 删除或覆盖同步目标时只移除链接本身，不再对 junction 调用 `remove_dir_all`，避免顺着 junction 删到 Central Repo 的实体文件（`unsync` / `delete` 同步受益）
 - Windows 优先创建 junction（目录软链需要管理员权限）；失败时清理 `junction` crate 遗留的空目录、输出告警，并让 CLI 告警真正可见（新增 stderr logger），回退 Copy 不再静默

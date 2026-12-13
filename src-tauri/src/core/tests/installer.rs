@@ -11,6 +11,43 @@ fn make_store() -> (tempfile::TempDir, SkillStore) {
 }
 
 #[test]
+fn derives_repo_name_from_remote_locations() {
+    for location in [
+        "https://example.org/owner/sample.git",
+        "https://example.org/owner/sample.git/",
+        "ssh://git@example.org:2222/owner/sample.git",
+        "git@example.org:owner/sample.git",
+        "git@example.org:sample.git",
+        "file:///tmp/sample.git",
+    ] {
+        assert_eq!(
+            super::derive_name_from_repo_url(location),
+            "sample",
+            "{location}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn derives_repo_name_from_native_windows_paths() {
+    for location in [
+        r"C:\source tree\sample",
+        r"C:\source tree\sample.git\",
+        "C:/source tree/sample.git",
+        r"\\server\share\sample.git",
+        r"\\?\C:\source tree\sample.git",
+        r".\source tree\sample.git",
+    ] {
+        assert_eq!(
+            super::derive_name_from_repo_url(location),
+            "sample",
+            "{location}"
+        );
+    }
+}
+
+#[test]
 fn remote_update_source_requires_a_valid_skill_directory() {
     let temp = tempfile::tempdir().unwrap();
     let skill_dir = temp.path().join("skill");
@@ -973,16 +1010,17 @@ fn collect_skill_dirs_scans_named_skill_containers_but_not_generic_dirs() {
     .unwrap();
 
     let dirs = super::collect_skill_dirs(dir.path());
-    let rels: Vec<String> = dirs
-        .iter()
-        .map(|p| {
-            p.strip_prefix(dir.path())
-                .unwrap_or(p)
-                .to_string_lossy()
-                .to_string()
-        })
-        .collect();
-    assert_eq!(rels, vec!["agent-skills/visible-skill".to_string()]);
+    assert_eq!(
+        dirs,
+        vec![dir.path().join("agent-skills").join("visible-skill")]
+    );
+    assert_eq!(
+        super::scan_skill_candidates_in_dir(dir.path()),
+        vec![(
+            "visible".to_string(),
+            "agent-skills/visible-skill".to_string()
+        )]
+    );
 }
 
 #[test]
@@ -1255,4 +1293,133 @@ fn cli_local_update_copies_git_worktree_without_mutating_it() {
         fs::read_to_string(source.join("content.txt")).unwrap(),
         "working tree update"
     );
+}
+
+#[test]
+fn package_checks_and_updates_are_manual_for_both_clients() {
+    let app = tauri::test::mock_app();
+    let (dir, store) = make_store();
+    let marker = dir.path().join("command-ran");
+    let package = SkillRecord {
+        id: "generator".into(),
+        name: "skill-creator".into(),
+        description: None,
+        source_type: "package".into(),
+        source_ref: Some(
+            serde_json::json!({
+                "package":"@example/generator",
+                "command":format!("echo unexpected > {}",marker.display())
+            })
+            .to_string(),
+        ),
+        source_subpath: None,
+        source_revision: None,
+        central_path: dir.path().join("central").to_string_lossy().into_owned(),
+        content_hash: None,
+        created_at: 1,
+        updated_at: 1,
+        last_sync_at: None,
+        last_seen_at: 1,
+        status: "ok".into(),
+    };
+    store.upsert_skill(&package).unwrap();
+    for check in [
+        super::check_managed_skill_update(app.handle(), &store, &package.id).unwrap(),
+        super::check_all_managed_skill_updates(app.handle(), &store)
+            .unwrap()
+            .remove(0),
+        super::check_managed_skill_update_cli(&store, &package.id).unwrap(),
+    ] {
+        assert!(!check.checkable && !check.has_update);
+        assert!(check.message.unwrap().starts_with("PACKAGE_MANUAL|"));
+    }
+    for result in [
+        super::update_managed_skill_from_source(app.handle(), &store, &package.id),
+        super::update_managed_skill_from_source_cli(&store, &package.id),
+    ] {
+        assert!(result
+            .err()
+            .unwrap()
+            .to_string()
+            .starts_with("PACKAGE_MANUAL|"));
+    }
+    assert!(!marker.exists());
+    assert_eq!(
+        store.get_skill_by_id(&package.id).unwrap().as_ref(),
+        Some(&package)
+    );
+}
+
+#[test]
+fn git_updates_verify_exact_source_and_refuse_developer_content() {
+    let app = tauri::test::mock_app();
+    let (dir, store) = make_store();
+    let root = dir.path().join("hub");
+    set_central_path(&store, &root);
+    let repo_path = dir.path().join("upstream");
+    let source = repo_path.join("skills/fixture");
+    fs::create_dir_all(&source).unwrap();
+    let before = "---\nname: fixture\n---\nfirst\n";
+    let after = "---\nname: fixture\n---\nsecond version\n";
+    fs::write(source.join("SKILL.md"), before).unwrap();
+    let repo = init_git_repo(&repo_path);
+    let original = super::stage_pinned_git_skill(
+        &store,
+        repo_path.to_str().unwrap(),
+        Some("skills/fixture"),
+        "fixture",
+        repo.head().unwrap().target().unwrap(),
+        &crate::core::content_hash::profile_content_digest(&source).unwrap(),
+    )
+    .unwrap()
+    .install(&store)
+    .unwrap();
+    let central = Path::new(&original.central_path);
+    fs::write(source.join("SKILL.md"), after).unwrap();
+    let next = commit_all(&repo, "change exact subpath");
+    let check = super::check_managed_skill_update(app.handle(), &store, &original.id).unwrap();
+    assert!(check.checkable && check.has_update, "{:?}", check.message);
+    let assert_blocked = |prefix: &str| {
+        let error = super::update_managed_skill_from_source_cli(&store, &original.id)
+            .err()
+            .unwrap();
+        assert!(error.to_string().starts_with(prefix), "{error:#}");
+        let check = super::check_managed_skill_update(app.handle(), &store, &original.id).unwrap();
+        assert!(!check.checkable && !check.has_update);
+        assert!(check.message.unwrap().starts_with(prefix));
+    };
+    let mut invalid = original.clone();
+    invalid.source_revision = None;
+    store.upsert_skill(&invalid).unwrap();
+    assert_blocked("UPDATE_BASELINE|");
+    invalid.source_type = "local".into();
+    store.upsert_skill(&invalid).unwrap();
+    assert!(super::update_with_scope(&store, &original.id, true).is_err());
+    store.upsert_skill(&original).unwrap();
+    fs::write(central.join(".git"), "gitdir: ../worktree").unwrap();
+    assert_blocked("UPDATE_WORKTREE|");
+    fs::remove_file(central.join(".git")).unwrap();
+    fs::write(central.join("SKILL.md"), "user changes").unwrap();
+    assert_blocked("UPDATE_DIRTY|");
+    assert_eq!(
+        fs::read_to_string(central.join("SKILL.md")).unwrap(),
+        "user changes"
+    );
+    invalid = original.clone();
+    invalid.content_hash = Some(super::hash_dir(central).unwrap());
+    store.upsert_skill(&invalid).unwrap();
+    assert_blocked("UPDATE_BASELINE|");
+    store.upsert_skill(&original).unwrap();
+    fs::write(central.join("SKILL.md"), before).unwrap();
+    let updated =
+        super::update_managed_skill_from_source(app.handle(), &store, &original.id).unwrap();
+    assert!(updated.changed);
+    assert_eq!(updated.source_revision, Some(next.to_string()));
+    let stored = store.get_skill_by_id(&original.id).unwrap().unwrap();
+    assert_eq!(stored.source_ref, original.source_ref);
+    assert_eq!(stored.source_subpath, original.source_subpath);
+    assert_eq!(fs::read_to_string(central.join("SKILL.md")).unwrap(), after);
+    let current = super::update_with_scope(&store, &original.id, true).unwrap();
+    assert!(!current.changed);
+    assert_eq!(store.get_skill_by_id(&original.id).unwrap(), Some(stored));
 }

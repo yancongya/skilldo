@@ -1,8 +1,8 @@
 use std::fs;
 
 use crate::core::sync_engine::{
-    copy_dir_recursive, is_same_link, link_mode_at, sync_dir_for_tool_with_overwrite,
-    sync_dir_hybrid, sync_dir_hybrid_with_overwrite, SyncMode,
+    copy_dir_recursive, is_same_link, link_central_to_source, link_mode_at,
+    sync_dir_for_tool_with_overwrite, sync_dir_hybrid, sync_dir_hybrid_with_overwrite, SyncMode,
 };
 
 #[test]
@@ -102,6 +102,98 @@ fn copy_overwrite_replaces_broken_symlink_target() {
     assert!(matches!(out.mode_used, SyncMode::Copy));
     assert!(target.join("s/a.txt").exists());
     assert_eq!(fs::read(target.join("s/a.txt")).unwrap(), b"ok");
+}
+
+#[test]
+fn linked_central_source_propagates_edits_through_two_link_hops() {
+    let root = tempfile::tempdir().unwrap();
+    let dev = root.path().join("dev").join("my-skill");
+    let central = root.path().join("central").join("my-skill");
+    let agent = root.path().join("agent").join("my-skill");
+    fs::create_dir_all(&dev).unwrap();
+    fs::create_dir_all(central.parent().unwrap()).unwrap();
+    fs::create_dir_all(agent.parent().unwrap()).unwrap();
+    fs::write(dev.join("SKILL.md"), b"v1").unwrap();
+
+    let out = link_central_to_source(&dev, &central).unwrap();
+    assert!(out.linked);
+    assert!(out.backup_path.is_none());
+    assert!(matches!(out.mode, SyncMode::Junction | SyncMode::Symlink));
+    assert!(is_same_link(&central, &dev));
+
+    let distributed = sync_dir_hybrid(&central, &agent).unwrap();
+    assert!(matches!(
+        distributed.mode_used,
+        SyncMode::Junction | SyncMode::Symlink
+    ));
+
+    assert_eq!(fs::read(agent.join("SKILL.md")).unwrap(), b"v1");
+    fs::write(dev.join("SKILL.md"), b"v2").unwrap();
+    assert_eq!(fs::read(central.join("SKILL.md")).unwrap(), b"v2");
+    assert_eq!(fs::read(agent.join("SKILL.md")).unwrap(), b"v2");
+
+    // The chain is genuinely the same file, so an edit from an agent side is
+    // visible in the developer directory too.
+    fs::write(agent.join("SKILL.md"), b"v3").unwrap();
+    assert_eq!(fs::read(dev.join("SKILL.md")).unwrap(), b"v3");
+
+    // Re-running is a no-op, never a replacement of the link with a copy.
+    let again = link_central_to_source(&dev, &central).unwrap();
+    assert!(!again.linked);
+    assert!(is_same_link(&central, &dev));
+}
+
+#[test]
+fn linked_central_source_backs_up_a_materialised_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let dev = root.path().join("dev").join("my-skill");
+    let central = root.path().join("central").join("my-skill");
+    fs::create_dir_all(&dev).unwrap();
+    fs::create_dir_all(&central).unwrap();
+    fs::write(dev.join("SKILL.md"), b"dev version").unwrap();
+    fs::write(central.join("SKILL.md"), b"old central").unwrap();
+    fs::write(central.join("local-edit.md"), b"precious").unwrap();
+
+    let out = link_central_to_source(&dev, &central).unwrap();
+    let backup = out
+        .backup_path
+        .expect("existing directory must be preserved");
+    assert_eq!(fs::read(backup.join("local-edit.md")).unwrap(), b"precious");
+    assert_eq!(fs::read(central.join("SKILL.md")).unwrap(), b"dev version");
+    assert!(!central.join("local-edit.md").exists());
+}
+
+#[test]
+fn repointing_a_linked_source_never_deletes_the_old_developer_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let dev_a = root.path().join("dev-a").join("my-skill");
+    let dev_b = root.path().join("dev-b").join("my-skill");
+    let central = root.path().join("central").join("my-skill");
+    fs::create_dir_all(&dev_a).unwrap();
+    fs::create_dir_all(&dev_b).unwrap();
+    fs::create_dir_all(central.parent().unwrap()).unwrap();
+    fs::write(dev_a.join("SKILL.md"), b"a").unwrap();
+    fs::write(dev_b.join("SKILL.md"), b"b").unwrap();
+
+    link_central_to_source(&dev_a, &central).unwrap();
+    let out = link_central_to_source(&dev_b, &central).unwrap();
+    assert!(out.linked);
+    assert!(is_same_link(&central, &dev_b));
+    assert_eq!(fs::read(dev_a.join("SKILL.md")).unwrap(), b"a");
+    assert_eq!(fs::read(central.join("SKILL.md")).unwrap(), b"b");
+}
+
+#[test]
+fn linked_central_source_rejects_a_directory_inside_the_central_repository() {
+    let root = tempfile::tempdir().unwrap();
+    let central_parent = root.path().join("central");
+    let dev = central_parent.join("another-skill");
+    fs::create_dir_all(&dev).unwrap();
+    fs::write(dev.join("SKILL.md"), b"inside").unwrap();
+
+    let err = link_central_to_source(&dev, &central_parent.join("my-skill")).unwrap_err();
+    assert!(format!("{:#}", err).contains("outside the central repository"));
+    assert_eq!(fs::read(dev.join("SKILL.md")).unwrap(), b"inside");
 }
 
 #[cfg(windows)]

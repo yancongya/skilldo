@@ -37,6 +37,7 @@
 - [快速开始](#快速开始)
 - [CLI 命令总表](#cli-命令总表)
 - [架构](#架构)
+- [外部开发目录实时链接](#外部开发目录实时链接)
 - [跨设备配置](#跨设备配置)
 - [支持的 AI 编程工具](#支持的-ai-编程工具)
 - [构建脚本](#构建脚本)
@@ -188,6 +189,8 @@ npm run dev                # 仅 Web 预览（无后端）
 | `skilldo unsync --skill <name> --tool <key> [--scope project --project-path <path>]` | 移除全局或项目目标 |
 | `skilldo config get\|set <key> [value] [--stdin] [--json]` | 读写标量或结构化配置；密钥用 stdin |
 | `skilldo update --skill <name> [--yes]` | 从来源更新（自动 git pull） |
+| `skilldo track-local --skill <name> --path <dir> [--yes]` | 把已托管技能指向校验过的本地目录，保留原有 Git 溯源，不执行 Git 操作 |
+| `skilldo link-local [--skill <name>] --path <dir> [--yes]` | 把中心仓库条目变成指向外部开发目录的实时链接（不复制） |
 | `skilldo update --all [--yes]` | 更新所有 git 管理的技能 |
 | `skilldo delete --skill <name> [--yes]` | 删除技能及其所有目标 |
 | `skilldo push --skill <name> [-m "msg"]` | 提交并推送 git 管理的技能 |
@@ -232,6 +235,30 @@ npm run dev                # 仅 Web 预览（无后端）
 - **三套前端**共享同一个 `core/` 引擎与同一个 SQLite 数据库
 - CLI 与 GUI 状态自动保持同步
 - Agent 通过其技能目录中的 `SKILL.md` 自动发现 `skilldo`
+
+<p align="right">(<a href="#readme-top">回到顶部</a>)</p>
+
+## 外部开发目录实时链接
+
+默认 `install --url <本地路径>` 会把目录**复制**进中心仓库，之后你在原目录的修改不会同步过去。如果你希望开发目录本身就是唯一真源，用 `link-local`：
+
+```bash
+# 一次性登记。中心仓库里的条目会变成 junction（Windows）或 symlink（macOS/Linux）
+skilldo link-local --skill my-skill --path D:\dev\my-skill --yes
+
+# 分发到某个工具；已存在的分发目标无需重建
+skilldo sync --skill my-skill --tool claude_code
+```
+
+```
+D:\dev\my-skill  ──实时链接──▶  ~/.skillshub/my-skill  ──junction──▶  ~/.claude/skills/my-skill
+```
+
+- 改开发目录，中心仓库路径与所有已分发的 agent 目录**立刻**看到新内容，不需要跑 `update` 或 `sync`。整条链指向同一个文件，从 agent 侧改也能在开发目录看到。
+- 链接型技能执行 `update --skill` 是空操作，绝不会把链接换成过期副本；`update --all` 仍只刷新 Git 来源的技能。
+- `delete` 只删链接，你的开发目录不会被删除。
+- 若该技能原已有实体副本，会保留为同级的 `.skilldo-old-link-*` 备份，不会直接删掉。
+- 开发目录必须包含 `SKILL.md`、且不能位于中心仓库内部；链接创建必须成功——静默回退 Copy 会被拒绝，因为那样修改就无法再传播。
 
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
@@ -394,10 +421,11 @@ SkillDo 支持 **47** 个 AI 编程工具。项目级 skills 目录相对所选�
 ## 常见问题
 
 - Skill 存在哪里？中心仓库（Central Repo）默认是 `~/.skillshub`，可在设置里修改。
+- 能不能继续在自己的目录里开发 Skill？可以——`skilldo link-local --skill <名称> --path <目录> --yes` 会把中心仓库条目变成指向该目录的实时链接，改完立刻同步到所有 agent（见「外部开发目录实时链接」）。普通的 `install --url <本地路径>` 是复制，`track-local` 则仍需每次改完跑一次 `update --skill`。
 - 标签用于什么？标签只用于查找和整理 Skill，不会改变 Skill 的同步目录，也不会改变哪些工具可以使用它。
 - 什么是项目级同步？外部通用 Skill 仍然只在中心仓库保存一份，项目目录只是它的同步目标。项目自己维护的 Skill 则应直接提交到父项目 Git 仓库。跨设备 Profile 只记录父仓库 URL、分支/revision 和仓库内相对路径，不保存电脑 A 的绝对项目路径；电脑 B clone/pull 父项目后即可重新识别。
 - Cursor 为什么强制 Copy？Cursor 当前不支持软链（symlink/junction）形式的技能目录，因此同步到 Cursor 时会固定使用目录复制（copy）。
-- 为什么有时会变成 Copy？默认优先 symlink/junction，但在某些系统（尤其 Windows）可能因为权限/策略导致无法创建链接，会自动回退到目录复制。
+- 为什么有时会变成 Copy？Windows 默认优先创建 junction（目录软链需要管理员权限），失败时会清理残留空目录、在 stderr 输出告警，然后才回退到目录复制，不会静默降级。对健康的链接重复执行 `sync` 是空操作，不会把链接换成副本。
 - `TARGET_EXISTS|...` 是什么意思？目标目录已存在且默认不覆盖（为了安全）。你需要先清理目标目录，或在“接管/覆盖”的明确流程里重试。
 - macOS Gatekeeper 备注（未签名/未公证构建，不同 macOS 版本表现可能不同）：如提示“已损坏/无法验证开发者”，可执行 `xattr -cr "/Applications/SkillDo.app"`（[参考](https://v2.tauri.app/distribute/#macos)）。
 - 为什么旧版本的 Linux CLI 装不上？Linux x64 CLI 资产由 `release-cli-linux` 构建任务发布；该任务上线前的 Release 只有 macOS / Windows 资产，升级到新版或用 `./scripts/build.sh cli` 从源码构建即可。Linux arm64 暂无预编译包。

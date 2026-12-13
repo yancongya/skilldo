@@ -175,7 +175,7 @@ fn get_managed_skills_impl_maps_targets() {
 }
 
 #[test]
-fn get_managed_skills_backfills_featured_local_skill_to_official_git() {
+fn featured_name_cannot_replace_local_source() {
     let (dir, store) = make_store();
     let source_dir = dir.path().join("skill-creator-source");
     let central_dir = dir.path().join("skill-creator-central");
@@ -202,25 +202,15 @@ fn get_managed_skills_backfills_featured_local_skill_to_official_git() {
     let out = get_managed_skills_impl(&store).unwrap();
 
     assert_eq!(out.len(), 1);
-    assert_eq!(out[0].source_origin, "official");
-    assert_eq!(out[0].update_strategy, "git_pull");
-    assert!(out[0]
-        .origin_remote_url
-        .as_deref()
-        .unwrap_or_default()
-        .contains("github.com"));
-
-    let patched = store.get_skill_by_id("s1").unwrap().unwrap();
-    assert_eq!(patched.source_type, "git");
-    assert!(patched
-        .source_ref
-        .as_deref()
-        .unwrap_or_default()
-        .contains("github.com"));
+    assert_eq!(out[0].source_origin, "local");
+    assert_eq!(out[0].origin_role, "unknown");
+    assert_eq!(out[0].update_strategy, "local_copy");
+    assert!(out[0].origin_remote_url.is_none());
+    assert_eq!(store.get_skill_by_id("s1").unwrap(), Some(skill));
 }
 
 #[test]
-fn get_managed_skills_backfills_known_npx_installed_official_skill() {
+fn known_generator_name_cannot_replace_local_source() {
     let (dir, store) = make_store();
     let source_dir = dir.path().join("cloudflare-source");
     let central_dir = dir.path().join("cloudflare-central");
@@ -246,18 +236,11 @@ fn get_managed_skills_backfills_known_npx_installed_official_skill() {
 
     let out = get_managed_skills_impl(&store).unwrap();
 
-    assert_eq!(out[0].source_origin, "official");
-    assert_eq!(out[0].update_strategy, "git_pull");
-    assert_eq!(
-        out[0].origin_remote_url.as_deref(),
-        Some("https://github.com/cloudflare/skills/tree/main/skills/cloudflare")
-    );
-    let patched = store.get_skill_by_id("s1").unwrap().unwrap();
-    assert_eq!(patched.source_type, "git");
-    assert_eq!(
-        patched.source_ref.as_deref(),
-        Some("https://github.com/cloudflare/skills/tree/main/skills/cloudflare")
-    );
+    assert_eq!(out[0].source_origin, "local");
+    assert_eq!(out[0].origin_role, "unknown");
+    assert_eq!(out[0].update_strategy, "local_copy");
+    assert!(out[0].origin_remote_url.is_none());
+    assert_eq!(store.get_skill_by_id("s1").unwrap(), Some(skill));
 }
 
 #[test]
@@ -328,7 +311,8 @@ fn origin_rules_classify_package_source() {
     );
     assert_eq!(inferred.origin_kind, "package");
     assert_eq!(inferred.origin_role, "repository");
-    assert_eq!(inferred.update_strategy, "package_refresh");
+    assert_eq!(inferred.update_strategy, "package_manual");
+    assert!(inferred.remote_url.is_none());
     assert_eq!(inferred.publish_strategy, "none");
 }
 
@@ -342,7 +326,7 @@ fn origin_rules_do_not_treat_tool_skill_dirs_as_official() {
         &rules,
     );
     assert_eq!(inferred.origin_kind, "local");
-    assert_eq!(inferred.origin_role, "mine");
+    assert_eq!(inferred.origin_role, "unknown");
     assert_eq!(inferred.publish_strategy, "none");
 }
 

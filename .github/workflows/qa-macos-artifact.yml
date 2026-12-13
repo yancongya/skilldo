@@ -1,0 +1,66 @@
+name: Build macOS QA artifact
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [qa/macos-artifact]
+
+permissions:
+  contents: read
+
+jobs:
+  macos-package:
+    name: Build arm64 app and DMG without publishing
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Build package with release publishing disabled
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install pkg-config cmake
+          npm ci
+          printf '%s\n' '{"bundle":{"createUpdaterArtifacts":false}}' > "$RUNNER_TEMP/skilldo-qa.conf.json"
+          npm run tauri:build -- --target aarch64-apple-darwin --bundles app,dmg --config "$RUNNER_TEMP/skilldo-qa.conf.json"
+      - name: Verify bundle layout and retain evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=src-tauri/target/aarch64-apple-darwin/release/bundle
+          app="$bundle/macos/SkillDo.app"
+          cli="$app/Contents/MacOS/skilldo"
+          test -x "$app/Contents/MacOS/app"
+          test -x "$cli"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")" = app
+          mkdir qa-artifacts
+          shopt -s nullglob
+          dmgs=("$bundle/dmg/"*.dmg)
+          test "${#dmgs[@]}" -eq 1
+          cp "${dmgs[0]}" qa-artifacts/
+          ditto -c -k --keepParent "$app" qa-artifacts/SkillDo-app.zip
+          {
+            printf 'source_sha=%s\n' "$GITHUB_SHA"
+            printf 'cli_version='
+            "$cli" --version
+            file "$cli"
+            shasum -a 256 "$cli" qa-artifacts/*.dmg qa-artifacts/SkillDo-app.zip
+            codesign --verify --deep --strict --verbose=2 "$app" 2>&1 && echo 'codesign_check=pass' || echo 'codesign_check=not_verified'
+            spctl --assess --type execute --verbose=2 "$app" 2>&1 && echo 'gatekeeper_check=pass' || echo 'gatekeeper_check=not_verified'
+            echo 'A QA artifact is not a production release or proof of first-launch registration.'
+          } | tee qa-artifacts/evidence.txt
+      - uses: actions/upload-artifact@v6
+        with:
+          name: skilldo-macos-arm64-qa
+          path: qa-artifacts/*
+          if-no-files-found: error
+          retention-days: 7

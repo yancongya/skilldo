@@ -29,6 +29,17 @@ const getSkillOrigin = (skill: ManagedSkill, t: TFunction): SkillOrigin => {
   const source = normalizeSource(skill.source_ref)
   const sourceTitle = skill.source_ref?.trim() || skill.central_path
 
+  const linked = sourceType === 'local_link' || skill.update_strategy === 'local_link'
+  if (linked || skill.update_strategy === 'local_copy' || (sourceType === 'local' && skill.source_ref?.trim())) {
+    const label = linked ? t('origin.localLink') : t('origin.localCopy')
+    const repo = skill.origin_owner && skill.origin_repo ? `${skill.origin_owner}/${skill.origin_repo}` : null
+    return {
+      kind: 'local',
+      label,
+      title: [label, sourceTitle, repo].filter(Boolean).join('\n'),
+    }
+  }
+
   if (backendOrigin === 'official') {
     return {
       kind: 'official',

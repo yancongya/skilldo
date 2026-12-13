@@ -20,10 +20,10 @@ use super::github_download::{download_github_directory, parse_github_api_params}
 use super::skill_store::{SkillOriginRecord, SkillRecord, SkillStore};
 use super::sync_engine::copy_dir_recursive;
 use super::sync_engine::is_same_link;
+use super::sync_engine::link_central_to_source;
 use super::sync_engine::remove_path_any;
 use super::sync_engine::sync_dir_copy_with_overwrite;
 use super::sync_engine::sync_dir_hybrid_with_overwrite;
-use super::tool_adapters::is_tool_installed;
 use super::tool_adapters::{adapter_by_key, resolve_project_path, supports_project_scope};
 
 pub struct InstallResult {
@@ -31,6 +31,16 @@ pub struct InstallResult {
     pub name: String,
     pub central_path: PathBuf,
     pub content_hash: Option<String>,
+}
+
+pub struct LinkLocalResult {
+    pub skill_id: String,
+    pub name: String,
+    pub central_path: PathBuf,
+    pub source_path: PathBuf,
+    pub backup_path: Option<PathBuf>,
+    pub created: bool,
+    pub linked: bool,
 }
 
 /// GitHub credentials are optional for public installs. Resolve the token only
@@ -415,7 +425,7 @@ pub fn install_git_skill<R: tauri::Runtime>(
     }
 
     let now = now_ms();
-    let content_hash = compute_content_hash(&central_path);
+    let content_hash = hash_dir(&central_path).ok();
 
     let record = SkillRecord {
         id: Uuid::new_v4().to_string(),
@@ -458,17 +468,6 @@ fn package_source_ref(package: &str, command: Option<&str>) -> Result<String> {
             .filter(|value| !value.is_empty())
             .map(str::to_string),
     })?)
-}
-
-fn parse_package_source_ref(source_ref: &str) -> Result<PackageSourceRef> {
-    if source_ref.trim_start().starts_with('{') {
-        Ok(serde_json::from_str(source_ref)?)
-    } else {
-        Ok(PackageSourceRef {
-            package: source_ref.trim().to_string(),
-            command: None,
-        })
-    }
 }
 
 fn render_package_command(package: &str, command: Option<&str>, dest: &Path) -> String {
@@ -521,7 +520,7 @@ fn resolve_single_generated_skill(
     if let Some(subpath) = requested_subpath.filter(|value| !value.trim().is_empty()) {
         let source = output_dir.join(subpath);
         ensure_installable_skill_dir(&source)?;
-        return Ok((source, Some(subpath.to_string())));
+        return Ok((source, Some(portable_skill_subpath(Path::new(subpath)))));
     }
     if is_skill_dir(output_dir) {
         return Ok((output_dir.to_path_buf(), Some(".".to_string())));
@@ -539,11 +538,8 @@ fn resolve_single_generated_skill(
         );
     }
     let source = candidates[0].clone();
-    let rel = source
-        .strip_prefix(output_dir)
-        .unwrap_or(&source)
-        .to_string_lossy()
-        .to_string();
+    let rel = relative_skill_subpath(output_dir, &source)
+        .context("package Skill directory is not under the package output")?;
     Ok((source, Some(rel)))
 }
 
@@ -609,7 +605,7 @@ pub fn install_package_skill<R: tauri::Runtime>(
 }
 
 /// CLI-friendly variant of [`install_package_skill`] that resolves the central
-/// repo path without a Tauri runtime handle (used by backup restore).
+/// repo path without a Tauri runtime handle. Only for explicit installation.
 pub fn install_package_skill_cli(
     store: &SkillStore,
     package: &str,
@@ -812,18 +808,29 @@ fn now_ms() -> i64 {
 }
 
 fn derive_name_from_repo_url(repo_url: &str) -> String {
-    let mut name = repo_url
-        .split('/')
-        .next_back()
-        .unwrap_or("skill")
-        .to_string();
-    if let Some(stripped) = name.strip_suffix(".git") {
-        name = stripped.to_string();
-    }
-    if name.is_empty() {
+    let path = Path::new(repo_url);
+    let leaf = if !repo_url.contains("://")
+        && (path.has_root() || (cfg!(windows) && repo_url.contains('\\')))
+    {
+        path.file_name().and_then(|name| name.to_str())
+    } else {
+        // A bare SCP-style location has no slash between the host and repo.
+        let location = if !repo_url.contains("://") {
+            repo_url
+                .split_once(':')
+                .filter(|(host, _)| !host.contains('/'))
+                .map_or(repo_url, |(_, location)| location)
+        } else {
+            repo_url
+        };
+        location.trim_end_matches('/').rsplit('/').next()
+    };
+    let leaf = leaf.unwrap_or_default();
+    let name = leaf.strip_suffix(".git").unwrap_or(leaf);
+    if name.is_empty() || matches!(name, "." | "..") {
         "skill".to_string()
     } else {
-        name
+        name.to_string()
     }
 }
 
@@ -967,17 +974,30 @@ fn collect_skill_dirs(repo_dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn portable_skill_subpath(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        path.to_string_lossy().replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+}
+
+fn relative_skill_subpath(base: &Path, path: &Path) -> Option<String> {
+    path.strip_prefix(base).ok().map(portable_skill_subpath)
+}
+
 /// Scan all skill candidates in a repo directory, returning (name, relative_subpath) pairs.
-/// Used for auto-matching when updating legacy skills with missing source_subpath.
+#[cfg(test)]
 fn scan_skill_candidates_in_dir(repo_dir: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for p in collect_skill_dirs(repo_dir) {
         let (name, _) = extract_skill_info(&p, repo_dir);
-        let rel = p
-            .strip_prefix(repo_dir)
-            .unwrap_or(&p)
-            .to_string_lossy()
-            .to_string();
+        let Some(rel) = relative_skill_subpath(repo_dir, &p) else {
+            continue;
+        };
         out.push((name, rel));
     }
     out
@@ -1007,6 +1027,7 @@ fn should_compute_content_hash() -> bool {
 }
 
 pub struct UpdateResult {
+    pub changed: bool,
     pub skill_id: String,
     pub name: String,
     #[allow(dead_code)]
@@ -1037,435 +1058,294 @@ pub struct UpdateCheckResult {
 }
 
 pub fn check_managed_skill_update<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
+    _app: &tauri::AppHandle<R>,
+    store: &SkillStore,
+    skill_id: &str,
+) -> Result<UpdateCheckResult> {
+    check_managed_skill_update_cli(store, skill_id)
+}
+
+pub fn check_all_managed_skill_updates<R: tauri::Runtime>(
+    _app: &tauri::AppHandle<R>,
+    store: &SkillStore,
+) -> Result<Vec<UpdateCheckResult>> {
+    Ok(store
+        .list_skills()?
+        .iter()
+        .map(|record| check_record(store, record))
+        .collect())
+}
+
+pub fn check_managed_skill_update_cli(
     store: &SkillStore,
     skill_id: &str,
 ) -> Result<UpdateCheckResult> {
     let record = store
         .get_skill_by_id(skill_id)?
-        .ok_or_else(|| anyhow::anyhow!("skill not found"))?;
-    check_skill_record_update(app, store, &record)
+        .context("skill not found")?;
+    Ok(check_record(store, &record))
 }
 
-pub fn check_all_managed_skill_updates<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    store: &SkillStore,
-) -> Result<Vec<UpdateCheckResult>> {
-    let skills = store.list_skills()?;
-    let mut out = Vec::with_capacity(skills.len());
-    for skill in skills {
-        match check_skill_record_update(app, store, &skill) {
-            Ok(result) => out.push(result),
-            Err(err) => out.push(UpdateCheckResult {
-                skill_id: skill.id,
-                name: skill.name,
-                checkable: false,
-                has_update: false,
-                has_local_changes: false,
-                current_revision: skill.source_revision,
-                latest_revision: None,
-                current_hash: skill.content_hash,
-                latest_hash: None,
-                message: Some(err.to_string()),
-            }),
-        }
-    }
-    Ok(out)
-}
-
-fn check_skill_record_update<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    store: &SkillStore,
-    record: &SkillRecord,
-) -> Result<UpdateCheckResult> {
-    let central_path = PathBuf::from(&record.central_path);
-    if !central_path.exists() {
-        return Ok(UpdateCheckResult {
-            skill_id: record.id.clone(),
-            name: record.name.clone(),
-            checkable: false,
-            has_update: false,
-            has_local_changes: false,
-            current_revision: record.source_revision.clone(),
-            latest_revision: None,
-            current_hash: record.content_hash.clone(),
-            latest_hash: None,
-            message: Some(format!("central path not found: {:?}", central_path)),
-        });
-    }
-
-    let current_hash = hash_dir(&central_path).ok().or(record.content_hash.clone());
-    let mut latest_revision = None;
-    let latest_hash;
-    let mut has_local_changes = false;
-    let mut cleanup_dir: Option<PathBuf> = None;
-
-    if record.source_type == "git" {
-        let repo_url = record
-            .source_ref
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("missing source_ref for git skill"))?;
-        let parsed = parse_github_url(repo_url);
-        let (repo_dir, rev) = if let Some(subpath) = record.source_subpath.as_deref() {
-            clone_to_cache_subpath(
-                app,
-                store,
-                &parsed.clone_url,
-                parsed.branch.as_deref(),
-                subpath,
-                None,
-            )?
-        } else {
-            clone_to_cache(
-                app,
-                store,
-                &parsed.clone_url,
-                parsed.branch.as_deref(),
-                None,
-            )?
-        };
-        latest_revision = Some(rev);
-        let mut resolved_subpath = record
-            .source_subpath
-            .as_deref()
-            .or(parsed.subpath.as_deref())
-            .map(str::to_string);
-        if resolved_subpath.is_none() && count_skills_in_repo(&repo_dir) >= 2 {
-            let candidates = scan_skill_candidates_in_dir(&repo_dir);
-            let skill_name = record.name.to_lowercase();
-            if let Some(matched) = candidates.iter().find(|c| c.0 == record.name).or_else(|| {
-                let fuzzy: Vec<_> = candidates
-                    .iter()
-                    .filter(|c| {
-                        let cn = c.0.to_lowercase();
-                        cn.contains(&skill_name) || skill_name.contains(&cn)
-                    })
-                    .collect();
-                if fuzzy.len() == 1 {
-                    Some(fuzzy[0])
-                } else {
-                    None
-                }
-            }) {
-                resolved_subpath = Some(matched.1.clone());
-                let mut patched = record.clone();
-                patched.source_subpath = Some(matched.1.clone());
-                let _ = store.upsert_skill(&patched);
-            }
-        }
-        let source_dir = resolved_subpath
-            .as_deref()
-            .map(|subpath| repo_dir.join(subpath))
-            .unwrap_or(repo_dir);
-        if let Err(err) = validate_remote_update_source(&source_dir) {
-            return Ok(UpdateCheckResult {
+fn check_record(store: &SkillStore, record: &SkillRecord) -> UpdateCheckResult {
+    match prepare_update(store, record, false) {
+        Ok(prepared) => prepared.check,
+        Err(error) => {
+            let message = error.to_string();
+            UpdateCheckResult {
                 skill_id: record.id.clone(),
                 name: record.name.clone(),
                 checkable: false,
                 has_update: false,
-                has_local_changes: false,
+                has_local_changes: message.starts_with("UPDATE_DIRTY|"),
                 current_revision: record.source_revision.clone(),
-                latest_revision,
-                current_hash,
+                latest_revision: None,
+                current_hash: None,
                 latest_hash: None,
-                message: Some(err.to_string()),
-            });
+                message: Some(message),
+            }
         }
-        latest_hash = hash_dir(&source_dir).ok();
-        if store
-            .get_skill_origin(&record.id)?
-            .as_ref()
-            .map(|origin| origin.publish_strategy.as_str())
-            == Some("git_push")
-        {
-            has_local_changes = match (&current_hash, &latest_hash) {
-                (Some(current), Some(latest)) => current != latest,
-                _ => false,
-            };
-        }
-    } else if record.source_type == "local" {
-        let source = record
-            .source_ref
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("missing source_ref for local skill"))?;
-        let source_path = PathBuf::from(source);
-        if !source_path.exists() {
-            anyhow::bail!("source path not found: {:?}", source_path);
-        }
-        latest_hash = hash_dir(&source_path).ok();
-    } else if record.source_type == "package" {
-        let source_ref = record
-            .source_ref
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("missing source_ref for package skill"))?;
-        let package = parse_package_source_ref(source_ref)?;
-        let central_parent = central_path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("invalid central path"))?
-            .to_path_buf();
-        let output_dir = central_parent.join(format!(".skilldo-check-{}", Uuid::new_v4()));
-        run_package_command(&package.package, package.command.as_deref(), &output_dir)?;
-        let (source_dir, _) =
-            resolve_single_generated_skill(&output_dir, record.source_subpath.as_deref())?;
-        latest_hash = hash_dir(&source_dir).ok();
-        cleanup_dir = Some(output_dir);
-    } else {
-        return Ok(UpdateCheckResult {
-            skill_id: record.id.clone(),
-            name: record.name.clone(),
-            checkable: false,
-            has_update: false,
-            has_local_changes: false,
-            current_revision: record.source_revision.clone(),
-            latest_revision: None,
-            current_hash,
-            latest_hash: None,
-            message: Some(format!("unsupported source_type: {}", record.source_type)),
-        });
     }
+}
 
-    if let Some(path) = cleanup_dir {
-        let _ = std::fs::remove_dir_all(path);
-    }
-
-    let baseline_hash = record.content_hash.as_ref().or(current_hash.as_ref());
-    let has_update = match (baseline_hash, &latest_hash) {
-        (Some(current), Some(latest)) => current != latest,
-        _ => match (&record.source_revision, &latest_revision) {
-            (Some(current), Some(latest)) => current != latest,
-            _ => false,
-        },
-    };
-
-    Ok(UpdateCheckResult {
-        skill_id: record.id.clone(),
-        name: record.name.clone(),
-        checkable: true,
-        has_update,
-        has_local_changes,
-        current_revision: record.source_revision.clone(),
-        latest_revision,
-        current_hash,
-        latest_hash,
-        message: None,
-    })
+// Publishing is the only operation which may inspect an upstream for a dirty central copy.
+pub(super) fn check_publish_revision(
+    store: &SkillStore,
+    record: &SkillRecord,
+) -> Result<UpdateCheckResult> {
+    Ok(prepare_update(store, record, true)?.check)
 }
 
 pub fn update_managed_skill_from_source<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
+    _app: &tauri::AppHandle<R>,
     store: &SkillStore,
     skill_id: &str,
 ) -> Result<UpdateResult> {
-    let record = store
-        .get_skill_by_id(skill_id)?
-        .ok_or_else(|| anyhow::anyhow!("skill not found"))?;
+    update_managed_skill_from_source_cli(store, skill_id)
+}
 
-    let central_path = PathBuf::from(record.central_path.clone());
-    if !central_path.exists() {
-        anyhow::bail!("central path not found: {:?}", central_path);
+struct PreparedUpdate {
+    check: UpdateCheckResult,
+    source: PathBuf,
+    _staging: Option<GitRestoreStaging>,
+}
+
+fn verify_ordinary_tree(path: &Path, central: bool) -> Result<()> {
+    if !path.is_absolute() || super::registry::directory_state(path) != "ready" {
+        anyhow::bail!(
+            "UPDATE_PATH|Directory is linked, missing, or inaccessible; update it manually"
+        );
     }
-    let central_parent = central_path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("invalid central path"))?
-        .to_path_buf();
-
-    let now = now_ms();
-
-    // Build new content in a sibling temp dir for safe swap.
-    let staging_dir = central_parent.join(format!(".skilldo-update-{}", Uuid::new_v4()));
-    if staging_dir.exists() {
-        let _ = std::fs::remove_dir_all(&staging_dir);
+    if central
+        && path
+            .ancestors()
+            .any(|p| std::fs::symlink_metadata(p.join(".git")).is_ok())
+    {
+        anyhow::bail!(
+            "UPDATE_WORKTREE|Developer checkouts must be updated in their own repository"
+        );
     }
+    for entry in walkdir::WalkDir::new(path).follow_links(false) {
+        let entry = entry.context("UPDATE_PATH|Cannot inspect the Skill directory")?;
+        if entry.file_name().eq_ignore_ascii_case(".git") {
+            anyhow::bail!("UPDATE_WORKTREE|Update would replace a Git working tree");
+        }
+        let meta = std::fs::symlink_metadata(entry.path())
+            .context("UPDATE_PATH|Unreadable Skill entry")?;
+        if super::registry::linked(&meta) || !(meta.is_dir() || meta.is_file()) {
+            anyhow::bail!("UPDATE_PATH|Cannot safely replace links or special files");
+        }
+    }
+    Ok(())
+}
 
-    let mut new_revision: Option<String> = None;
-
-    if record.source_type == "git" {
-        let repo_url = record
-            .source_ref
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("missing source_ref for git skill"))?;
-        let parsed = parse_github_url(repo_url);
-
-        let (repo_dir, rev) = if let Some(subpath) = record.source_subpath.as_deref() {
-            clone_to_cache_subpath(
-                app,
-                store,
-                &parsed.clone_url,
-                parsed.branch.as_deref(),
-                subpath,
-                None,
-            )?
-        } else {
-            clone_to_cache(
-                app,
-                store,
-                &parsed.clone_url,
-                parsed.branch.as_deref(),
-                None,
-            )?
-        };
-        new_revision = Some(rev);
-
-        // Prefer stored source_subpath (from install time) over URL-parsed subpath.
-        // For legacy records where source_subpath is NULL and URL has no subpath,
-        // try to auto-match by skill name in the repo (backfill).
-        let mut resolved_subpath = record
-            .source_subpath
-            .as_deref()
-            .or(parsed.subpath.as_deref())
-            .map(|s| s.to_string());
-        if resolved_subpath.is_none() && count_skills_in_repo(&repo_dir) >= 2 {
-            // Multi-skill repo with no stored subpath: match by name
-            let candidates = scan_skill_candidates_in_dir(&repo_dir);
-            let skill_name = record.name.to_lowercase();
-            if let Some(matched) = candidates.iter().find(|c| c.0 == record.name).or_else(|| {
-                // Fuzzy: bidirectional containment (e.g. "react-best-practices" vs "vercel-react-best-practices")
-                let fuzzy: Vec<_> = candidates
-                    .iter()
-                    .filter(|c| {
-                        let cn = c.0.to_lowercase();
-                        cn.contains(&skill_name) || skill_name.contains(&cn)
-                    })
-                    .collect();
-                if fuzzy.len() == 1 {
-                    Some(fuzzy[0])
-                } else {
-                    None
-                }
-            }) {
-                resolved_subpath = Some(matched.1.clone());
-                // Backfill source_subpath for future updates
-                let mut patched = record.clone();
-                patched.source_subpath = Some(matched.1.clone());
-                let _ = store.upsert_skill(&patched);
+fn update_git_source(store: &SkillStore, record: &SkillRecord) -> Result<ParsedGitSource> {
+    let raw = record
+        .source_ref
+        .as_deref()
+        .context("UPDATE_SOURCE|Missing Git source")?;
+    let mut parsed = parse_github_url(raw);
+    let remote = &parsed.clone_url;
+    if remote.trim().is_empty()
+        || raw.chars().any(char::is_control)
+        || (!Path::new(remote).is_absolute()
+            && !remote.starts_with("file://")
+            && super::registry::repository_id(remote).is_none())
+    {
+        anyhow::bail!("UPDATE_SOURCE|Unverified Git source");
+    }
+    if let Some(origin) = store.get_skill_origin(&record.id)? {
+        if origin.manual_override && origin.update_strategy != "git_pull" {
+            anyhow::bail!("UPDATE_MANUAL|Manual source override; verify the Git source first");
+        }
+        if let Some(branch) = origin.branch {
+            if parsed
+                .branch
+                .as_ref()
+                .is_some_and(|selected| *selected != branch)
+            {
+                anyhow::bail!("UPDATE_SOURCE|Conflicting Git branches");
             }
+            parsed.branch = Some(branch);
         }
-        let copy_src = if let Some(subpath) = &resolved_subpath {
-            repo_dir.join(subpath)
-        } else {
-            repo_dir.clone()
-        };
-        if !copy_src.exists() {
-            anyhow::bail!("path not found in repo: {:?}", copy_src);
-        }
-
-        copy_dir_recursive(&copy_src, &staging_dir)
-            .with_context(|| format!("copy {:?} -> {:?}", copy_src, staging_dir))?;
-    } else if record.source_type == "local" {
-        let source = record
-            .source_ref
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("missing source_ref for local skill"))?;
-        let source_path = PathBuf::from(source);
-        if !source_path.exists() {
-            anyhow::bail!("source path not found: {:?}", source_path);
-        }
-        copy_dir_recursive(&source_path, &staging_dir)
-            .with_context(|| format!("copy {:?} -> {:?}", source_path, staging_dir))?;
-    } else if record.source_type == "package" {
-        let source_ref = record
-            .source_ref
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("missing source_ref for package skill"))?;
-        let package = parse_package_source_ref(source_ref)?;
-        let output_dir = central_parent.join(format!(".skilldo-package-{}", Uuid::new_v4()));
-        if output_dir.exists() {
-            let _ = std::fs::remove_dir_all(&output_dir);
-        }
-        run_package_command(&package.package, package.command.as_deref(), &output_dir)?;
-        let (source_dir, _source_subpath) =
-            resolve_single_generated_skill(&output_dir, record.source_subpath.as_deref())?;
-        copy_dir_recursive(&source_dir, &staging_dir)
-            .with_context(|| format!("copy {:?} -> {:?}", source_dir, staging_dir))?;
-        let _ = std::fs::remove_dir_all(&output_dir);
-    } else {
-        anyhow::bail!("unsupported source_type for update: {}", record.source_type);
     }
-
-    // Keep the previous central directory for recovery. Never discard the only
-    // local copy during a source update; users may have files outside Git's tree.
-    let old_backup = central_parent.join(format!(".skilldo-old-{}", Uuid::new_v4()));
-    std::fs::rename(&central_path, &old_backup)
-        .with_context(|| format!("failed to preserve old central dir {:?}", central_path))?;
-    if let Err(err) = std::fs::rename(&staging_dir, &central_path) {
-        // Fallback for cross-device rename: copy then delete staging.
-        if let Err(copy_err) = copy_dir_recursive(&staging_dir, &central_path) {
-            let _ = std::fs::remove_dir_all(&central_path);
-            let restore_err = std::fs::rename(&old_backup, &central_path).err();
-            return Err(copy_err).with_context(|| {
-                format!("fallback copy failed after {err}; previous central directory restore: {restore_err:?}")
-            });
+    if let Some(stored) = record.source_subpath.as_deref() {
+        if parsed
+            .subpath
+            .as_deref()
+            .is_some_and(|embedded| embedded != stored)
+        {
+            anyhow::bail!("UPDATE_SOURCE|Git source and saved subpath disagree");
         }
-        let _ = std::fs::remove_dir_all(&staging_dir);
-        // Still surface original rename error in logs for troubleshooting.
-        eprintln!("[update] rename warning: {}", err);
+        parsed.subpath = Some(stored.to_string());
     }
+    parsed.subpath = parsed.subpath.filter(|path| path != ".");
+    if parsed
+        .subpath
+        .as_deref()
+        .is_some_and(|p| !p.split('/').all(portable_git_component))
+    {
+        anyhow::bail!("UPDATE_SOURCE|Invalid Git subpath");
+    }
+    Ok(parsed)
+}
 
-    let content_hash = compute_content_hash(&central_path);
-    let description = parse_skill_md(&central_path.join("SKILL.md"))
-        .and_then(|(_, desc)| desc)
-        .or(record.description.clone());
-
-    // Update DB skill row.
-    let updated = SkillRecord {
-        id: record.id.clone(),
-        name: record.name.clone(),
-        description,
-        source_type: record.source_type.clone(),
-        source_ref: record.source_ref.clone(),
-        source_subpath: record.source_subpath.clone(),
-        source_revision: new_revision.clone().or(record.source_revision.clone()),
-        central_path: record.central_path.clone(),
-        content_hash: content_hash.clone(),
-        created_at: record.created_at,
-        updated_at: now,
-        last_sync_at: record.last_sync_at,
-        last_seen_at: now,
-        status: "ok".to_string(),
+fn materialize_update_tree(
+    repo: &git2::Repository,
+    revision: git2::Oid,
+    subpath: Option<&str>,
+    directory: &Path,
+) -> Result<git2::Oid> {
+    let root = repo.find_commit(revision)?.tree()?;
+    let tree = match subpath {
+        Some(path) => repo.find_tree(root.get_path(Path::new(path))?.id())?,
+        None => root,
     };
-    store.upsert_skill(&updated)?;
+    write_pinned_git_tree(repo, &tree, directory)?;
+    validate_remote_update_source(directory)?;
+    Ok(tree.id())
+}
 
-    // If any targets are "copy", re-sync them so changes propagate. Symlinks update automatically.
-    // Cursor 目前不支持软链/junction，因此无论历史 mode 如何，都需要强制 copy 回灌。
-    let targets = store.list_skill_targets(skill_id)?;
-    let mut updated_targets: Vec<String> = Vec::new();
-    for t in targets {
-        // Project scoped targets live under a project root and do not require global tool install detection.
-        if t.scope == "global" {
-            if let Some(adapter) = adapter_by_key(&t.tool) {
-                if !is_tool_installed(&adapter).unwrap_or(false) {
-                    continue;
-                }
-            }
-        }
-        let force_copy = t.mode == "copy" || t.tool == "cursor";
-        if force_copy {
-            let target_path = PathBuf::from(&t.target_path);
-            let sync_res = sync_dir_copy_with_overwrite(&central_path, &target_path, true)?;
-            let record = super::skill_store::SkillTargetRecord {
-                id: t.id.clone(),
-                skill_id: t.skill_id.clone(),
-                tool: t.tool.clone(),
-                scope: t.scope.clone(),
-                project_path: t.project_path.clone(),
-                target_path: sync_res.target_path.to_string_lossy().to_string(),
-                mode: "copy".to_string(),
-                status: "ok".to_string(),
-                last_error: None,
-                synced_at: Some(now),
-            };
-            store.upsert_skill_target(&record)?;
-            updated_targets.push(t.tool.clone());
-        }
+fn prepare_update(
+    store: &SkillStore,
+    record: &SkillRecord,
+    for_publish: bool,
+) -> Result<PreparedUpdate> {
+    use super::content_hash::profile_content_digest;
+    use super::git_fetcher::{fetch_update_commits, full_git_revision};
+
+    match record.source_type.as_str() {
+        "git" | "local" => {}
+        "package" => anyhow::bail!("PACKAGE_MANUAL|Review and reinstall this generator manually; saved commands are never run"),
+        _ => anyhow::bail!("UPDATE_SOURCE|Unverified source; automatic update disabled"),
     }
-
-    Ok(UpdateResult {
-        skill_id: record.id,
-        name: record.name,
-        central_path,
-        content_hash,
-        source_revision: new_revision,
-        updated_targets,
+    let central = Path::new(&record.central_path);
+    verify_ordinary_tree(central, true)?;
+    ensure_installable_skill_dir(central)?;
+    let current = hash_dir(central).context("UPDATE_PATH|Cannot read current content")?;
+    let baseline = record.content_hash.as_deref();
+    let dirty = baseline.is_some_and(|hash| !hash.eq_ignore_ascii_case(&current));
+    if dirty && !for_publish {
+        anyhow::bail!("UPDATE_DIRTY|Local changes detected; central copy was not replaced");
+    }
+    let (source, latest_revision, changed, staging) = if record.source_type == "git" {
+        let parsed = update_git_source(store, record)?;
+        let revision = record
+            .source_revision
+            .as_deref()
+            .and_then(full_git_revision)
+            .context("UPDATE_BASELINE|Missing verified Git revision")?;
+        if !baseline
+            .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            anyhow::bail!("UPDATE_BASELINE|Missing verified Git content hash");
+        }
+        let root = resolve_central_repo_path_cli(store)?;
+        if central.parent().and_then(|p| p.canonicalize().ok())
+            != Some(
+                root.canonicalize()
+                    .context("UPDATE_PATH|Central root unavailable")?,
+            )
+        {
+            anyhow::bail!("UPDATE_PATH|Skill is outside the configured central directory");
+        }
+        let staging = GitRestoreStaging::create(&std::env::temp_dir())?;
+        let (repo, latest) = fetch_update_commits(
+            &parsed.clone_url,
+            &staging.0.join("git"),
+            revision,
+            parsed.branch.as_deref(),
+        )
+        .map_err(|_| {
+            anyhow::anyhow!("UPDATE_FETCH|Could not verify the installed revision and upstream tip")
+        })?;
+        let previous = staging.0.join("previous");
+        let source = staging.0.join("latest");
+        let old_tree =
+            materialize_update_tree(&repo, revision, parsed.subpath.as_deref(), &previous)
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "UPDATE_BASELINE|No valid Skill at this exact Git revision and subpath"
+                    )
+                })?;
+        // Older root installs copied the cache marker alongside the checkout.
+        let marker = central.join(".skilldo-cache.json");
+        if marker.is_file() && !previous.join(".skilldo-cache.json").exists() {
+            let meta = serde_json::from_slice::<RepoCacheMeta>(&std::fs::read(&marker)?)?;
+            if meta.head.as_deref().and_then(full_git_revision) != Some(revision) {
+                anyhow::bail!(
+                    "UPDATE_BASELINE|Git cache metadata does not match the recorded revision"
+                );
+            }
+            std::fs::copy(marker, previous.join(".skilldo-cache.json"))?;
+        }
+        if !dirty && profile_content_digest(&previous)? != profile_content_digest(central)? {
+            anyhow::bail!("UPDATE_BASELINE|Installed content does not match the exact Git source");
+        }
+        let new_tree = materialize_update_tree(&repo, latest, parsed.subpath.as_deref(), &source)
+            .map_err(|_| {
+            anyhow::anyhow!("UPDATE_SOURCE|No valid Skill at the exact upstream subpath")
+        })?;
+        (
+            source,
+            Some(latest.to_string()),
+            old_tree != new_tree,
+            Some(staging),
+        )
+    } else {
+        let source = PathBuf::from(
+            record
+                .source_ref
+                .as_deref()
+                .context("UPDATE_SOURCE|Missing local path")?,
+        );
+        if !source.is_absolute() || super::registry::directory_state(&source) != "ready" {
+            anyhow::bail!("UPDATE_PATH|Local source is missing or redirected");
+        }
+        let source = source.canonicalize()?;
+        let dest = central.canonicalize()?;
+        if source.starts_with(&dest) || dest.starts_with(&source) {
+            anyhow::bail!("UPDATE_PATH|Local source overlaps the central copy");
+        }
+        ensure_installable_skill_dir(&source)?;
+        let changed = profile_content_digest(&source)? != profile_content_digest(central)?;
+        (source, None, changed, None)
+    };
+    let latest = hash_dir(&source).context("UPDATE_PATH|Cannot read upstream content")?;
+    Ok(PreparedUpdate {
+        check: UpdateCheckResult {
+            skill_id: record.id.clone(),
+            name: record.name.clone(),
+            checkable: true,
+            has_update: changed,
+            has_local_changes: dirty,
+            current_revision: record.source_revision.clone(),
+            latest_revision,
+            current_hash: Some(current),
+            latest_hash: Some(latest),
+            message: None,
+        },
+        source,
+        _staging: staging,
     })
 }
 
@@ -1600,11 +1480,9 @@ pub fn list_git_skills<R: tauri::Runtime>(
         } else if dir.is_dir() {
             for p in collect_skill_dirs(&dir) {
                 let (name, desc) = extract_skill_info(&p, &repo_dir);
-                let rel = p
-                    .strip_prefix(&repo_dir)
-                    .unwrap_or(&p)
-                    .to_string_lossy()
-                    .to_string();
+                let Some(rel) = relative_skill_subpath(&repo_dir, &p) else {
+                    continue;
+                };
                 out.push(GitSkillCandidate {
                     name,
                     description: desc,
@@ -1630,11 +1508,9 @@ pub fn list_git_skills<R: tauri::Runtime>(
 
     for p in collect_skill_dirs(&repo_dir) {
         let (name, desc) = extract_skill_info(&p, &repo_dir);
-        let rel = p
-            .strip_prefix(&repo_dir)
-            .unwrap_or(&p)
-            .to_string_lossy()
-            .to_string();
+        let Some(rel) = relative_skill_subpath(&repo_dir, &p) else {
+            continue;
+        };
         out.push(GitSkillCandidate {
             name,
             description: desc,
@@ -1700,11 +1576,9 @@ pub fn list_local_skills(base_path: &Path) -> Result<Vec<LocalSkillCandidate>> {
                     continue;
                 }
                 let skill_md = p.join("SKILL.md");
-                let rel = p
-                    .strip_prefix(base_path)
-                    .unwrap_or(&p)
-                    .to_string_lossy()
-                    .to_string();
+                let Some(rel) = relative_skill_subpath(base_path, &p) else {
+                    continue;
+                };
                 if skill_md.exists() {
                     match parse_skill_md_with_reason(&skill_md) {
                         Ok((name, desc)) => {
@@ -1781,10 +1655,9 @@ pub fn install_git_skill_from_selection<R: tauri::Runtime>(
         if subpath == "." {
             derive_name_from_repo_url(&parsed.clone_url)
         } else {
-            subpath
-                .rsplit('/')
-                .next()
-                .map(|s| s.to_string())
+            Path::new(subpath)
+                .file_name()
+                .map(|part| part.to_string_lossy().into_owned())
                 .unwrap_or_else(|| derive_name_from_repo_url(&parsed.clone_url))
         }
     });
@@ -1840,11 +1713,11 @@ pub fn install_git_skill_from_selection<R: tauri::Runtime>(
     }
 
     let now = now_ms();
-    let content_hash = compute_content_hash(&central_path);
+    let content_hash = hash_dir(&central_path).ok();
     let source_subpath = if subpath == "." {
         None
     } else {
-        Some(subpath.to_string())
+        Some(portable_skill_subpath(Path::new(subpath)))
     };
     let record = SkillRecord {
         id: Uuid::new_v4().to_string(),
@@ -2377,6 +2250,211 @@ fn clone_to_cache_subpath_cli(
     Ok((repo_dir, rev))
 }
 
+fn portable_git_component(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    !name.is_empty()
+        && !name.ends_with(['.', ' '])
+        && !name.eq_ignore_ascii_case(".git")
+        && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "1" | "2"
+                        | "3"
+                        | "4"
+                        | "5"
+                        | "6"
+                        | "7"
+                        | "8"
+                        | "9"
+                        | "\u{00b9}"
+                        | "\u{00b2}"
+                        | "\u{00b3}"
+                )
+            })
+        && !name
+            .chars()
+            .any(|ch| ch.is_control() || "<>:\"/\\|?*".contains(ch))
+}
+
+fn write_pinned_git_tree(
+    repo: &git2::Repository,
+    tree: &git2::Tree<'_>,
+    dest: &Path,
+) -> Result<()> {
+    use std::io::Write;
+    std::fs::create_dir(dest)?;
+    let mut names = std::collections::BTreeSet::new();
+    for entry in tree.iter() {
+        let name = entry
+            .name()
+            .filter(|name| portable_git_component(name))
+            .context("Pinned Git tree contains a non-portable path component")?;
+        if !names.insert(name.to_lowercase()) {
+            anyhow::bail!("Pinned Git tree contains case-colliding paths");
+        }
+        let path = dest.join(name);
+        match entry.filemode() {
+            0o040000 => write_pinned_git_tree(repo, &repo.find_tree(entry.id())?, &path)?,
+            0o100644 | 0o100755 => {
+                let blob = repo.find_blob(entry.id())?;
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)?;
+                file.write_all(blob.content())?;
+                #[cfg(unix)]
+                if entry.filemode() == 0o100755 {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+                }
+            }
+            _ => anyhow::bail!("Pinned Git tree contains a link, submodule, or unsupported entry"),
+        }
+    }
+    Ok(())
+}
+
+struct GitRestoreStaging(PathBuf);
+
+impl GitRestoreStaging {
+    fn create(parent: &Path) -> Result<Self> {
+        let staging = parent.join(format!(".skilldo-stage-{}", Uuid::new_v4()));
+        let builder = &mut std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&staging)?;
+        Ok(Self(staging))
+    }
+}
+
+impl Drop for GitRestoreStaging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(crate) struct StagedGitSkill {
+    _staging: GitRestoreStaging,
+    files: PathBuf,
+    record: SkillRecord,
+    digest: String,
+}
+
+pub(crate) fn stage_pinned_git_skill(
+    store: &SkillStore,
+    repo_ref: &str,
+    subpath: Option<&str>,
+    name: &str,
+    revision: git2::Oid,
+    expected_digest: &str,
+) -> Result<StagedGitSkill> {
+    use super::content_hash::{profile_content_digest, valid_profile_digest};
+    use super::git_fetcher::fetch_exact_commit;
+
+    if !portable_git_component(name) || !valid_profile_digest(expected_digest) {
+        anyhow::bail!("Invalid pinned Skill name or Profile digest");
+    }
+    let parsed = parse_github_url(repo_ref);
+    let source_subpath = subpath.map(str::to_string);
+    let embedded = parsed.subpath.as_deref();
+    if subpath
+        .zip(embedded)
+        .is_some_and(|(left, right)| left != right)
+    {
+        anyhow::bail!("Profile Skill subpath and repository URL disagree");
+    }
+    let subpath = subpath.or(embedded).filter(|path| *path != ".");
+    if subpath.is_some_and(|path| !path.split('/').all(portable_git_component)) {
+        anyhow::bail!("Invalid pinned Git Skill subpath");
+    }
+
+    let central_path = resolve_central_repo_path_cli(store)?.join(name);
+    match std::fs::symlink_metadata(&central_path) {
+        Ok(_) => anyhow::bail!("Pinned Skill destination already exists"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect pinned Skill destination"),
+    }
+    let staging = GitRestoreStaging::create(&std::env::temp_dir())?;
+    let repo = fetch_exact_commit(&parsed.clone_url, &staging.0.join("git"), revision)?;
+    let root = repo.find_commit(revision)?.tree()?;
+    let tree = match subpath {
+        Some(path) => repo.find_tree(root.get_path(Path::new(path))?.id())?,
+        None => root,
+    };
+    let staged = match subpath {
+        Some(path) => staging.0.join("files").join(path),
+        None => staging.0.join("files"),
+    };
+    if let Some(parent) = staged.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    write_pinned_git_tree(&repo, &tree, &staged)?;
+    ensure_installable_skill_dir(&staged)?;
+    if !profile_content_digest(&staged)?.eq_ignore_ascii_case(expected_digest) {
+        anyhow::bail!("Pinned Git Skill content digest does not match the Profile");
+    }
+
+    let now = now_ms();
+    let record = SkillRecord {
+        id: Uuid::new_v4().to_string(),
+        name: name.to_string(),
+        description: parse_skill_md(&staged.join("SKILL.md")).and_then(|(_, desc)| desc),
+        source_type: "git".to_string(),
+        source_ref: Some(repo_ref.to_string()),
+        source_subpath,
+        source_revision: Some(revision.to_string()),
+        central_path: central_path.to_string_lossy().into_owned(),
+        content_hash: None,
+        created_at: now,
+        updated_at: now,
+        last_sync_at: None,
+        last_seen_at: now,
+        status: "ok".to_string(),
+    };
+    Ok(StagedGitSkill {
+        _staging: staging,
+        files: staged,
+        record,
+        digest: expected_digest.to_string(),
+    })
+}
+
+impl StagedGitSkill {
+    pub(crate) fn install(mut self, store: &SkillStore) -> Result<SkillRecord> {
+        use super::content_hash::profile_content_digest;
+
+        let central_path = PathBuf::from(&self.record.central_path);
+        let central_path = central_path.as_path();
+        ensure_central_repo(central_path.parent().context("missing central directory")?)?;
+        // Reserve the destination without replacing an existing directory on any OS.
+        std::fs::create_dir(central_path).context("reserve pinned Skill destination")?;
+        let install = (|| -> Result<()> {
+            copy_dir_recursive(&self.files, central_path)?;
+            if !profile_content_digest(central_path)?.eq_ignore_ascii_case(&self.digest) {
+                anyhow::bail!("Installed Skill content digest does not match the Profile");
+            }
+            self.record.content_hash = Some(hash_dir(central_path)?);
+            store.upsert_skill(&self.record)
+        })();
+        if let Err(error) = install {
+            let _ = std::fs::remove_dir_all(central_path);
+            return Err(error);
+        }
+        Ok(self.record)
+    }
+}
+
 /// CLI variant of `install_git_skill`: no AppHandle, no cancel token.
 pub fn install_git_skill_cli(
     store: &SkillStore,
@@ -2476,7 +2554,7 @@ pub fn install_git_skill_cli(
     }
 
     let now = now_ms();
-    let content_hash = compute_content_hash(&central_path);
+    let content_hash = hash_dir(&central_path).ok();
     let description = parse_skill_md(&central_path.join("SKILL.md")).and_then(|(_, desc)| desc);
 
     let record = SkillRecord {
@@ -2484,7 +2562,11 @@ pub fn install_git_skill_cli(
         name: name.clone(),
         description,
         source_type: "git".to_string(),
-        source_ref: Some(parsed.clone_url),
+        source_ref: Some(if parsed.branch.is_some() {
+            repo_url.to_string()
+        } else {
+            parsed.clone_url
+        }),
         source_subpath: parsed.subpath,
         source_revision: Some(revision),
         central_path: central_path.to_string_lossy().to_string(),
@@ -2639,287 +2721,281 @@ pub fn install_local_skill_cli(
     })
 }
 
-/// CLI variant of `check_managed_skill_update`: no AppHandle.
-pub fn check_managed_skill_update_cli(
-    store: &SkillStore,
-    skill_id: &str,
-) -> Result<UpdateCheckResult> {
-    let record = store
-        .get_skill_by_id(skill_id)?
-        .ok_or_else(|| anyhow::anyhow!("skill not found"))?;
-
-    let central_path = PathBuf::from(&record.central_path);
-    if !central_path.exists() {
-        return Ok(UpdateCheckResult {
-            skill_id: record.id,
-            name: record.name,
-            checkable: false,
-            has_update: false,
-            has_local_changes: false,
-            current_revision: record.source_revision,
-            latest_revision: None,
-            current_hash: record.content_hash,
-            latest_hash: None,
-            message: Some(format!("central path not found: {:?}", central_path)),
-        });
-    }
-
-    let current_hash = hash_dir(&central_path).ok().or(record.content_hash.clone());
-    let mut latest_revision = None;
-    let mut has_local_changes = false;
-
-    if record.source_type == "git" {
-        let repo_url = record
-            .source_ref
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("missing source_ref for git skill"))?;
-        let parsed = parse_github_url(repo_url);
-        let (repo_dir, rev) = if let Some(subpath) = record.source_subpath.as_deref() {
-            clone_to_cache_subpath_cli(
-                store,
-                &parsed.clone_url,
-                parsed.branch.as_deref(),
-                subpath,
-                None,
-            )?
-        } else {
-            clone_to_cache_cli(store, &parsed.clone_url, parsed.branch.as_deref(), None)?
-        };
-        latest_revision = Some(rev);
-
-        let mut resolved_subpath = record
-            .source_subpath
-            .as_deref()
-            .or(parsed.subpath.as_deref())
-            .map(str::to_string);
-        if resolved_subpath.is_none() && count_skills_in_repo(&repo_dir) >= 2 {
-            let candidates = scan_skill_candidates_in_dir(&repo_dir);
-            let skill_name = record.name.to_lowercase();
-            if let Some(matched) = candidates.iter().find(|c| c.0.to_lowercase() == skill_name) {
-                resolved_subpath = Some(matched.1.clone());
-            }
-        }
-        let source_dir = if let Some(sub) = &resolved_subpath {
-            repo_dir.join(sub)
-        } else {
-            repo_dir
-        };
-        if let Err(err) = validate_remote_update_source(&source_dir) {
-            return Ok(UpdateCheckResult {
-                skill_id: record.id,
-                name: record.name,
-                checkable: false,
-                has_update: false,
-                has_local_changes: false,
-                current_revision: record.source_revision,
-                latest_revision,
-                current_hash,
-                latest_hash: None,
-                message: Some(err.to_string()),
-            });
-        }
-        let latest_hash = hash_dir(&source_dir).ok();
-        has_local_changes =
-            current_hash.is_some() && latest_hash.is_some() && current_hash != latest_hash;
-    }
-
-    let latest_hash = if record.source_type == "git" {
-        let repo_url = record.source_ref.as_deref().unwrap_or("");
-        let parsed = parse_github_url(repo_url);
-        let repo_dir = if let Some(subpath) = record.source_subpath.as_deref() {
-            clone_to_cache_subpath_cli(
-                store,
-                &parsed.clone_url,
-                parsed.branch.as_deref(),
-                subpath,
-                None,
-            )?
-            .0
-        } else {
-            clone_to_cache_cli(store, &parsed.clone_url, parsed.branch.as_deref(), None)?.0
-        };
-        let resolved_subpath = record
-            .source_subpath
-            .as_deref()
-            .or(parsed.subpath.as_deref());
-        let source_dir = if let Some(sub) = resolved_subpath {
-            repo_dir.join(sub)
-        } else {
-            repo_dir
-        };
-        hash_dir(&source_dir).ok()
+/// `canonicalize()` returns a Win32 verbatim path (`\\?\C:\...`). It is valid
+/// for filesystem calls but noisy in the database and JSON output, so strip it
+/// before persisting the developer directory.
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
     } else {
-        None
+        path.to_path_buf()
+    }
+}
+
+/// Registers an external development directory as the live source of a skill.
+///
+/// Instead of copying the directory into the central repository, the central
+/// path becomes a link to it. Every existing agent junction keeps working (it
+/// now resolves through two hops), and edits in the developer directory are
+/// visible everywhere immediately with no `update` or `sync` step.
+pub fn link_local_skill_cli(
+    store: &SkillStore,
+    source_path: &Path,
+    name: Option<String>,
+) -> Result<LinkLocalResult> {
+    let source = strip_verbatim_prefix(
+        &source_path
+            .canonicalize()
+            .with_context(|| format!("development directory not found: {:?}", source_path))?,
+    );
+    if !is_skill_dir(&source) {
+        anyhow::bail!(
+            "the development directory must contain SKILL.md: {:?}",
+            source
+        );
+    }
+    let name = name.unwrap_or_else(|| {
+        source
+            .file_name()
+            .map(|value| value.to_string_lossy().to_string())
+            .unwrap_or_else(|| "unnamed-skill".to_string())
+    });
+
+    let central_dir = resolve_central_repo_path_cli(store)?;
+    ensure_central_repo(&central_dir)?;
+    let existing = store
+        .list_skills()?
+        .into_iter()
+        .find(|skill| skill.name.eq_ignore_ascii_case(&name));
+    // Reuse the recorded path for existing skills: their agent junctions were
+    // created against exactly that string, so moving it would break `sync`.
+    let central_path = existing
+        .as_ref()
+        .map(|skill| PathBuf::from(&skill.central_path))
+        .unwrap_or_else(|| central_dir.join(&name));
+
+    let outcome = link_central_to_source(&source, &central_path)?;
+
+    let now = now_ms();
+    let content_hash = compute_content_hash(&central_path);
+    let description = parse_skill_md(&central_path.join("SKILL.md")).and_then(|(_, desc)| desc);
+    let source_ref = source.to_string_lossy().to_string();
+
+    let (record, created) = match existing {
+        Some(mut skill) => {
+            skill.source_type = "local".to_string();
+            skill.source_ref = Some(source_ref.clone());
+            skill.source_subpath = None;
+            skill.source_revision = None;
+            skill.content_hash = content_hash.clone();
+            skill.description = description.or(skill.description);
+            skill.status = "ok".to_string();
+            skill.updated_at = now;
+            skill.last_seen_at = now;
+            (skill, false)
+        }
+        None => (
+            SkillRecord {
+                id: Uuid::new_v4().to_string(),
+                name: name.clone(),
+                description,
+                source_type: "local".to_string(),
+                source_ref: Some(source_ref.clone()),
+                source_subpath: None,
+                source_revision: None,
+                central_path: central_path.to_string_lossy().to_string(),
+                content_hash: content_hash.clone(),
+                created_at: now,
+                updated_at: now,
+                last_sync_at: None,
+                last_seen_at: now,
+                status: "ok".to_string(),
+            },
+            true,
+        ),
     };
+    store.upsert_skill(&record)?;
 
-    let has_update = record.source_type == "git" && has_local_changes;
+    let previous_remote = store
+        .get_skill_origin(&record.id)?
+        .and_then(|origin| origin.remote_url);
+    store.upsert_skill_origin(&SkillOriginRecord {
+        skill_id: record.id.clone(),
+        origin_kind: "local".to_string(),
+        origin_role: "mine".to_string(),
+        provider: Some("local".to_string()),
+        remote_url: previous_remote,
+        owner: None,
+        repo: None,
+        branch: None,
+        subpath: None,
+        update_strategy: "local_link".to_string(),
+        publish_strategy: "none".to_string(),
+        manual_override: true,
+        reason: Some(
+            "The central directory is a live link to this developer directory; edits propagate without an update."
+                .to_string(),
+        ),
+        updated_at: now,
+    })?;
 
-    Ok(UpdateCheckResult {
+    Ok(LinkLocalResult {
         skill_id: record.id,
         name: record.name,
-        checkable: record.source_type == "git",
-        has_update,
-        has_local_changes,
-        current_revision: record.source_revision,
-        latest_revision,
-        current_hash,
-        latest_hash,
-        message: None,
+        central_path,
+        source_path: source,
+        backup_path: outcome.backup_path,
+        created,
+        linked: outcome.linked,
     })
 }
 
-/// CLI variant of `update_managed_skill_from_source`: no AppHandle.
+fn validate_update_target(central: &Path, destination: &Path, git: bool) -> Result<()> {
+    let parent = destination
+        .parent()
+        .context("UPDATE_TARGET|Invalid target path")?;
+    if !destination.is_absolute()
+        || destination
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || !matches!(
+            super::registry::directory_state(parent),
+            "ready" | "missing"
+        )
+        || destination.starts_with(central)
+        || central.starts_with(destination)
+    {
+        anyhow::bail!("UPDATE_TARGET|Unverified Agent destination");
+    }
+    match std::fs::symlink_metadata(destination) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err).context("UPDATE_TARGET|Cannot inspect Agent destination"),
+        Ok(_) => {}
+    }
+    if is_same_link(destination, central) {
+        return Ok(());
+    }
+    verify_ordinary_tree(destination, false)?;
+    if git
+        && super::content_hash::profile_content_digest(destination)?
+            != super::content_hash::profile_content_digest(central)?
+    {
+        anyhow::bail!("UPDATE_TARGET|Agent copy has local changes; review before updating");
+    }
+    Ok(())
+}
+
 pub fn update_managed_skill_from_source_cli(
     store: &SkillStore,
     skill_id: &str,
 ) -> Result<UpdateResult> {
-    let record = store
+    update_with_scope(store, skill_id, false)
+}
+
+pub(crate) fn update_with_scope(
+    store: &SkillStore,
+    skill_id: &str,
+    git_only: bool,
+) -> Result<UpdateResult> {
+    let mut record = store
         .get_skill_by_id(skill_id)?
-        .ok_or_else(|| anyhow::anyhow!("skill not found"))?;
-
-    let central_path = PathBuf::from(record.central_path.clone());
-    if !central_path.exists() {
-        anyhow::bail!("central path not found: {:?}", central_path);
+        .context("skill not found")?;
+    if git_only && record.source_type != "git" {
+        anyhow::bail!("UPDATE_SOURCE|Batch updates accept only Git copies");
     }
-    let central_parent = central_path
+    let central = PathBuf::from(&record.central_path);
+    let prepared = prepare_update(store, &record, false)?;
+    let git = record.source_type == "git";
+    if git && !prepared.check.has_update {
+        return Ok(UpdateResult {
+            changed: false,
+            skill_id: record.id,
+            name: record.name,
+            central_path: central,
+            content_hash: record.content_hash,
+            source_revision: record.source_revision,
+            updated_targets: vec![],
+        });
+    }
+
+    let parent = central
         .parent()
-        .ok_or_else(|| anyhow::anyhow!("invalid central path"))?
-        .to_path_buf();
-
-    let now = now_ms();
-    let staging_dir = central_parent.join(format!(".skilldo-update-{}", Uuid::new_v4()));
-    if staging_dir.exists() {
-        let _ = std::fs::remove_dir_all(&staging_dir);
+        .context("UPDATE_PATH|Invalid central directory")?;
+    let staging = GitRestoreStaging::create(parent)?;
+    let files = staging.0.join("files");
+    copy_dir_recursive(&prepared.source, &files)?;
+    ensure_installable_skill_dir(&files)?;
+    if super::content_hash::profile_content_digest(&prepared.source)?
+        != super::content_hash::profile_content_digest(&files)?
+    {
+        anyhow::bail!("UPDATE_SOURCE|Staged content did not match the selected Skill");
     }
 
-    let mut new_revision: Option<String> = None;
-
-    if record.source_type == "git" {
-        let repo_url = record
-            .source_ref
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("missing source_ref for git skill"))?;
-        let parsed = parse_github_url(repo_url);
-
-        let (repo_dir, rev) = if let Some(subpath) = record.source_subpath.as_deref() {
-            clone_to_cache_subpath_cli(
-                store,
-                &parsed.clone_url,
-                parsed.branch.as_deref(),
-                subpath,
-                None,
-            )?
-        } else {
-            clone_to_cache_cli(store, &parsed.clone_url, parsed.branch.as_deref(), None)?
-        };
-        new_revision = Some(rev);
-
-        let resolved_subpath = record
-            .source_subpath
-            .as_deref()
-            .or(parsed.subpath.as_deref())
-            .map(|s| s.to_string());
-        let copy_src = if let Some(subpath) = &resolved_subpath {
-            repo_dir.join(subpath)
-        } else {
-            repo_dir.clone()
-        };
-        if !copy_src.exists() {
-            anyhow::bail!("path not found in repo: {:?}", copy_src);
-        }
-        copy_dir_recursive(&copy_src, &staging_dir)
-            .with_context(|| format!("copy {:?} -> {:?}", copy_src, staging_dir))?;
-    } else if record.source_type == "local" {
-        let source = record
-            .source_ref
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("missing source_ref for local skill"))?;
-        let source_path = PathBuf::from(source);
-        if !source_path.exists() {
-            anyhow::bail!("source path not found: {:?}", source_path);
-        }
-        // A local source is the caller's working tree. Copy its current state
-        // without fetching, resetting, or otherwise mutating that repository.
-        copy_dir_recursive(&source_path, &staging_dir)
-            .with_context(|| format!("copy {:?} -> {:?}", source_path, staging_dir))?;
-    } else {
-        anyhow::bail!(
-            "unsupported source type for CLI update: {}",
-            record.source_type
-        );
-    }
-
-    ensure_installable_skill_dir(&staging_dir)?;
-
-    // Preserve the previous central directory for recovery instead of deleting
-    // user-created files that are not present in the source repository.
-    let old_backup = central_parent.join(format!(".skilldo-old-{}", Uuid::new_v4()));
-    std::fs::rename(&central_path, &old_backup)
-        .with_context(|| format!("rename {:?} -> {:?}", central_path, old_backup))?;
-    if let Err(err) = std::fs::rename(&staging_dir, &central_path) {
-        if let Err(restore_err) = std::fs::rename(&old_backup, &central_path) {
-            return Err(err).with_context(|| {
-                format!("failed to install staged Skill; restoring previous copy also failed: {restore_err}")
-            });
-        }
-        return Err(err).with_context(|| "restored previous SkillDo central copy");
-    }
-
-    let new_hash = compute_content_hash(&central_path);
-    let description = parse_skill_md(&central_path.join("SKILL.md"))
-        .and_then(|(_, desc)| desc)
-        .or(record.description.clone());
-
-    let mut patched = record.clone();
-    patched.description = description;
-    patched.updated_at = now;
-    patched.content_hash = new_hash.clone();
-    if let Some(rev) = &new_revision {
-        patched.source_revision = Some(rev.clone());
-    }
-    store.upsert_skill(&patched)?;
-
-    // Re-sync existing targets so they track the refreshed central directory.
-    //
-    // A target that is already a correct symlink follows the central path on
-    // its own, so re-materialising it would silently replace the link with a
-    // full duplicate of the skill — which is what this CLI path used to do on
-    // every update, without even correcting the stored `mode`. Symlink targets
-    // are therefore left alone when healthy and only repaired when missing or
-    // pointing elsewhere; copy targets (and Cursor, which cannot use symlinks)
-    // are still copied over as before. Mirrors the GUI path's semantics.
-    let targets = store.list_skill_targets(&patched.id)?;
-    let mut updated_targets = Vec::new();
+    let targets = store.list_skill_targets(skill_id)?;
     for target in &targets {
-        let target_path = std::path::PathBuf::from(&target.target_path);
-        // The filesystem is the source of truth here, not the stored `mode`:
-        // a target recorded as `symlink` can actually be a materialised copy
-        // (this CLI path used to create exactly that). A healthy link is always
-        // left as-is, because replacing it with a copy is a pure regression —
-        // wasted space plus a target that stops tracking the central directory.
-        if is_same_link(&target_path, &central_path) {
+        validate_update_target(&central, Path::new(&target.target_path), git)?;
+    }
+    verify_ordinary_tree(&central, true)?;
+    if store.get_skill_by_id(skill_id)?.as_ref() != Some(&record)
+        || Some(hash_dir(&central)?) != prepared.check.current_hash
+    {
+        anyhow::bail!("UPDATE_DIRTY|Skill changed while checking its source");
+    }
+    let old = parent.join(format!(".skilldo-old-{}", Uuid::new_v4()));
+    std::fs::rename(&central, &old).context("Could not keep the previous central copy")?;
+    if let Err(err) = std::fs::rename(&files, &central) {
+        std::fs::rename(&old, &central).context("Could not restore the previous central copy")?;
+        return Err(err).context("Could not install update; previous copy restored");
+    }
+    let now = now_ms();
+    record.description = parse_skill_md(&central.join("SKILL.md"))
+        .and_then(|(_, d)| d)
+        .or(record.description);
+    record.content_hash = Some(hash_dir(&central)?);
+    if git {
+        record.source_revision = prepared.check.latest_revision;
+    }
+    record.updated_at = now;
+    record.last_seen_at = now;
+    record.status = "ok".into();
+    store.upsert_skill(&record)?;
+
+    let mut updated_targets = Vec::new();
+    for mut target in targets {
+        let destination = Path::new(&target.target_path);
+        if is_same_link(destination, &central) {
             continue;
         }
-        if let Some(parent) = target_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let force_copy = target.mode == "copy" || target.tool == "cursor";
-        let res = if force_copy {
-            sync_dir_copy_with_overwrite(&central_path, &target_path, true)
+        let outcome = if target.mode == "copy" || target.tool == "cursor" {
+            sync_dir_copy_with_overwrite(&central, destination, true)
         } else {
-            sync_dir_hybrid_with_overwrite(&central_path, &target_path, true)
-        };
-        if res.is_ok() {
-            updated_targets.push(target.tool.clone());
+            sync_dir_hybrid_with_overwrite(&central, destination, true)
         }
+        .context("UPDATE_TARGET_FAILED|Central copy updated but Agent distribution failed")?;
+        target.mode = match outcome.mode_used {
+            super::sync_engine::SyncMode::Symlink => "symlink",
+            super::sync_engine::SyncMode::Junction => "junction",
+            super::sync_engine::SyncMode::Copy => "copy",
+            super::sync_engine::SyncMode::Auto => "auto",
+        }
+        .into();
+        target.status = "ok".into();
+        target.last_error = None;
+        target.synced_at = Some(now);
+        store.upsert_skill_target(&target)?;
+        updated_targets.push(target.tool);
     }
 
     Ok(UpdateResult {
-        skill_id: patched.id,
-        name: patched.name,
-        central_path,
-        content_hash: new_hash,
-        source_revision: new_revision,
+        changed: true,
+        skill_id: record.id,
+        name: record.name,
+        central_path: central,
+        content_hash: record.content_hash,
+        source_revision: record.source_revision,
         updated_targets,
     })
 }
@@ -3031,11 +3107,12 @@ pub fn delete_skill_cli(store: &SkillStore, skill_id: &str) -> Result<()> {
         let _ = remove_sync_target_path(&target_path);
     }
 
-    // Remove central repo copy.
+    // Remove the central entry. When the source was linked with
+    // `link-local`, this path is a junction/symlink to a developer directory
+    // that must survive: `remove_path_any` removes only the link itself,
+    // while `remove_dir_all` would traverse it and delete the user's work.
     let central_path = PathBuf::from(&record.central_path);
-    if central_path.exists() {
-        let _ = std::fs::remove_dir_all(&central_path);
-    }
+    let _ = remove_path_any(&central_path);
 
     // Remove from DB.
     store.delete_skill(skill_id)?;

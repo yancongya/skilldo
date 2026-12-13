@@ -10,33 +10,20 @@ const { execFileSync } = require("child_process");
 const path = require("path");
 const fs = require("fs");
 
-const BIN_DIR = path.join(__dirname, "..", "bin");
-const PLATFORM = getPlatform();
-const ARCH = getArch();
-const BINARY = path.join(BIN_DIR, `skilldo-${PLATFORM}-${ARCH}${PLATFORM === "windows" ? ".exe" : ""}`);
+const { releaseTarget } = require('./release-target.js');
 
-function getPlatform() {
-  const p = process.platform;
-  if (p === "darwin") return "macos";
-  if (p === "linux") return "linux";
-  if (p === "win32") return "windows";
-  throw new Error(`Unsupported platform: ${p}`);
-}
-
-// Keep in sync with npm/bin/install-binary.js: macOS always uses the aarch64
-// binary (Intel Macs run it through Rosetta 2), Windows uses x64 / arm64.
-function getArch() {
-  if (process.platform === "darwin") return "aarch64";
-  const a = process.arch;
-  if (a === "arm64" || a === "aarch64") return "arm64";
-  if (a === "x64" || a === "x86_64") return "x64";
-  throw new Error(`Unsupported architecture: ${a}`);
+let BINARY;
+try {
+  BINARY = path.join(__dirname, releaseTarget(process.platform, process.arch).binary);
+} catch (error) {
+  console.error(error.message);
+  process.exit(1);
 }
 
 if (!fs.existsSync(BINARY)) {
   console.error(
     `Error: SkillDo binary not found at ${BINARY}\n` +
-    `Run 'npx skilldo postinstall' or reinstall the package.`
+    `Reinstall the same SkillDo npm package with lifecycle scripts enabled.`
   );
   process.exit(1);
 }

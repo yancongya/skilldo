@@ -90,6 +90,106 @@ pub fn clone_or_pull(
     Ok(head.to_string())
 }
 
+pub(crate) fn full_git_revision(revision: &str) -> Option<git2::Oid> {
+    if revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        git2::Oid::from_str(revision)
+            .ok()
+            .filter(|oid| !oid.is_zero())
+    } else {
+        None
+    }
+}
+
+/// Fetch one exact commit into a throwaway bare repository, without checking out a branch.
+pub(crate) fn fetch_exact_commit(
+    repo_url: &str,
+    bare_path: &Path,
+    revision: git2::Oid,
+) -> Result<Repository> {
+    fetch_verified_commits(repo_url, bare_path, revision, None)
+}
+
+/// Read the installed commit and a single, explicit branch tip in one isolated fetch.
+pub(crate) fn fetch_update_commits(
+    repo_url: &str,
+    bare_path: &Path,
+    revision: git2::Oid,
+    branch: Option<&str>,
+) -> Result<(Repository, git2::Oid)> {
+    let upstream = match branch {
+        Some(name) => {
+            let reference = format!("refs/heads/{name}");
+            if !git2::Reference::is_valid_name(&reference) {
+                anyhow::bail!("Invalid Git branch");
+            }
+            reference
+        }
+        None => "HEAD".to_string(),
+    };
+    let repo = fetch_verified_commits(repo_url, bare_path, revision, Some(&upstream))?;
+    let tip = repo.refname_to_id("refs/skilldo/update")?;
+    repo.find_commit(tip)?;
+    Ok((repo, tip))
+}
+
+fn fetch_verified_commits(
+    repo_url: &str,
+    bare_path: &Path,
+    revision: git2::Oid,
+    upstream: Option<&str>,
+) -> Result<Repository> {
+    let repository =
+        Repository::init_bare(bare_path).context("create isolated Git staging repo")?;
+    let mut cmd = git_cmd();
+    cmd.env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .arg("--git-dir")
+        .arg(bare_path)
+        .arg("-c")
+        .arg(format!(
+            "core.hooksPath={}",
+            bare_path.join("skilldo-no-hooks").display()
+        ))
+        .args([
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.https.allow=always",
+            "-c",
+            "protocol.http.allow=always",
+            "-c",
+            "protocol.ssh.allow=always",
+            "-c",
+            "protocol.git.allow=always",
+            "-c",
+            "protocol.file.allow=always",
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--depth=1",
+            "--",
+            repo_url,
+        ])
+        .arg(revision.to_string());
+    if let Some(reference) = upstream {
+        cmd.arg(format!("{reference}:refs/skilldo/update"));
+    }
+    let output = run_cmd_with_timeout(
+        cmd,
+        git_fetch_timeout(),
+        "fetch pinned Git commit".into(),
+        None,
+    )
+    .map_err(|_| anyhow::anyhow!("Could not fetch pinned Git commit"))?;
+    if !output.status.success() || repository.find_commit(revision).is_err() {
+        anyhow::bail!("Pinned Git commit is unavailable");
+    }
+    Ok(repository)
+}
+
 pub fn clone_or_pull_sparse(
     repo_url: &str,
     dest: &Path,

@@ -1,5 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { TFunction } from 'i18next'
+import { toast } from 'sonner'
+import type { DesktopCliStatusDto } from '../types'
 import type { Update } from '@tauri-apps/plugin-updater'
 
 type UpdateStatus = 'idle' | 'checking' | 'up-to-date' | 'available' | 'downloading' | 'done' | 'error'
@@ -8,6 +10,67 @@ type UpdateSectionProps = {
   isTauri: boolean
   t: TFunction
 }
+
+const CompanionCli = memo(function CompanionCli({ t }: { t: TFunction }) {
+  const [status, setStatus] = useState<DesktopCliStatusDto | null>({ state: 'checking' })
+
+  useEffect(() => {
+    let stopped = false
+    let timer: number | undefined
+    let polls = 0
+    const readStatus = async () => {
+      try {
+        const { invoke } = await import('@tauri-apps/api/core')
+        if (stopped) return
+        const next = await invoke<DesktopCliStatusDto>('desktop_cli_status')
+        if (stopped) return
+        if (next.state === 'checking') {
+          if (++polls >= 60) return setStatus(null)
+          timer = window.setTimeout(readStatus, 1000)
+        }
+        setStatus(next)
+      } catch {
+        if (!stopped) setStatus(null)
+      }
+    }
+    void readStatus()
+    return () => {
+      stopped = true
+      window.clearTimeout(timer)
+    }
+  }, [])
+
+  const command = status && 'command' in status ? status.command : null
+  const copyPath = async () => {
+    if (!command) return
+    try {
+      await navigator.clipboard.writeText(command)
+      toast.success(t('copied'))
+    } catch {
+      toast.error(t('copyFailed'))
+    }
+  }
+
+  return (
+    <div className="settings-field" data-testid="companion-cli">
+      <div className="settings-label">{t('desktopCli.label')}</div>
+      <div className="settings-helper" role="status">
+        {t(`desktopCli.${status?.state ?? 'unavailable'}`)}
+        {command && status && 'onPath' in status && (
+          <> {t(status.onPath ? 'desktopCli.onPath' : 'desktopCli.offPath')}</>
+        )}
+      </div>
+      {command && (
+        <div className="settings-input-row">
+          <input readOnly className="settings-input mono" aria-label={t('desktopCli.path')} value={command} />
+          <button className="btn btn-secondary btn-sm" type="button" onClick={copyPath}>
+            {t('copy')}
+          </button>
+        </div>
+      )}
+    </div>
+  )
+})
 
 const UpdateSection = memo(function UpdateSection({
   isTauri,
@@ -163,6 +226,7 @@ const UpdateSection = memo(function UpdateSection({
       )}
       <div className="settings-helper">{t('updateHint')}</div>
       </div>
+      {isTauri && <CompanionCli t={t} />}
     </>
   )
 })

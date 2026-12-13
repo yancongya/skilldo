@@ -18,7 +18,7 @@ function replaceJsonStringProp(filePath, propName, newValue) {
   const re = new RegExp(`("${propName}"\\s*:\\s*")([^"]*)(")`);
   const m = original.match(re);
   if (!m) throw new Error(`Cannot find "${propName}" in ${filePath}`);
-  const updated = original.replace(re, `$1${newValue}$3`);
+  const updated = original.replace(re, (_match, prefix, _oldValue, suffix) => prefix + newValue + suffix);
   JSON.parse(updated);
   if (updated !== original) write(filePath, updated);
   return { from: m[2], to: newValue, changed: updated !== original };
@@ -90,6 +90,7 @@ function syncFromPackageJson() {
   const version = getPackageJsonVersion();
   const results = [];
   results.push({ file: "package.json", ...(replaceJsonStringProp("package.json", "version", version)) });
+  results.push({ file: "npm/package.json", ...(replaceJsonStringProp("npm/package.json", "version", version)) });
   results.push({ file: "package-lock.json", ...(setPackageLockVersion(version)) });
   results.push({ file: "src-tauri/tauri.conf.json", ...(replaceJsonStringProp("src-tauri/tauri.conf.json", "version", version)) });
   results.push({ file: "src-tauri/Cargo.toml", ...(replaceCargoPackageVersion("src-tauri/Cargo.toml", version)) });
@@ -100,6 +101,10 @@ function syncFromPackageJson() {
 function checkInSync() {
   const version = getPackageJsonVersion();
   const mismatches = [];
+  const npmWrapperVersion = JSON.parse(read("npm/package.json")).version;
+  if (npmWrapperVersion !== version) {
+    mismatches.push("npm/package.json version=" + npmWrapperVersion + " (expected " + version + ")");
+  }
 
   const tauriConfVersion = JSON.parse(read("src-tauri/tauri.conf.json")).version;
   if (tauriConfVersion !== version) {

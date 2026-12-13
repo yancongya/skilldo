@@ -223,6 +223,73 @@ impl SkillStore {
         &self.db_path
     }
 
+    // Separate from the portable database: journal writes must not change preview tokens or backups.
+    fn profile_receipt_path(&self) -> Result<PathBuf> {
+        let mut path = self.db_path.canonicalize()?.into_os_string();
+        path.push(".profile-receipt.sqlite3");
+        Ok(PathBuf::from(path))
+    }
+
+    pub(crate) fn read_profile_receipt(&self) -> Result<Option<String>> {
+        use rusqlite::OpenFlags;
+        let path = self.profile_receipt_path()?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => anyhow::ensure!(meta.is_file(), "Invalid Profile receipt path"),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let payload = conn
+            .query_row(
+                "SELECT payload FROM profile_receipt WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .context("Invalid Profile receipt database")?;
+        Ok(Some(payload))
+    }
+
+    pub(crate) fn save_profile_receipt(&self, previous: Option<&str>, payload: &str) -> Result<()> {
+        use rusqlite::OpenFlags;
+        let path = self.profile_receipt_path()?;
+        if previous.is_none() {
+            let mut options = std::fs::OpenOptions::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.create_new(true).write(true).open(&path)?;
+        }
+        anyhow::ensure!(
+            std::fs::symlink_metadata(&path)?.is_file(),
+            "Invalid Profile receipt path"
+        );
+        let mut conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let tx = conn.transaction()?;
+        if let Some(previous) = previous {
+            let changed = tx.execute(
+                "UPDATE profile_receipt SET payload=?1 WHERE id=1 AND payload=?2",
+                params![payload, previous],
+            )?;
+            anyhow::ensure!(
+                changed == 1,
+                "Profile receipt changed; review the latest execution"
+            );
+        } else {
+            tx.execute_batch("CREATE TABLE profile_receipt(id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL);")?;
+            tx.execute("INSERT INTO profile_receipt VALUES(1, ?1)", [payload])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn ensure_schema(&self) -> Result<()> {
         self.with_conn(|conn| {
             conn.execute_batch("PRAGMA foreign_keys = ON;")?;
@@ -385,9 +452,7 @@ impl SkillStore {
         result
     }
 
-    /// Produce an in-memory SQLite image suitable for portable backups by
-    /// clearing device-local authentication credentials from the snapshot.
-    pub fn export_backup_database_snapshot(&self) -> Result<Vec<u8>> {
+    fn sanitized_snapshot(&self) -> Result<Connection> {
         let source = Connection::open(&self.db_path)
             .with_context(|| format!("failed to open db at {:?}", self.db_path))?;
         let mut snapshot = Connection::open_in_memory().context("创建备份快照失败")?;
@@ -398,7 +463,68 @@ impl SkillStore {
         )?;
 
         clear_auth_credentials(&snapshot)?;
+        Ok(snapshot)
+    }
 
+    /// Profile approvals bind logical state, not SQLite page layout. Opening the
+    /// desktop populates inferred origins, which are not part of a Profile.
+    pub(crate) fn profile_database_digest(&self) -> Result<[u8; 32]> {
+        use rusqlite::types::ValueRef;
+        use sha2::{Digest, Sha256};
+
+        let snapshot = self.sanitized_snapshot()?;
+        let mut digest = Sha256::new();
+        for query in [
+            "PRAGMA user_version",
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name",
+            "SELECT * FROM sqlite_sequence ORDER BY name",
+            "SELECT * FROM settings ORDER BY key",
+            "SELECT * FROM skills ORDER BY id",
+            "SELECT * FROM skill_targets ORDER BY id",
+            "SELECT * FROM discovered_skills ORDER BY id",
+            "SELECT * FROM skill_tags ORDER BY id",
+            "SELECT * FROM skill_tag_links ORDER BY skill_id, tag_id",
+            "SELECT * FROM skill_origins WHERE manual_override != 0 ORDER BY skill_id",
+        ] {
+            digest.update([0xff]);
+            digest.update(query.as_bytes());
+            let mut statement = snapshot.prepare(query)?;
+            let columns = statement.column_count();
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                digest.update([0xfe]);
+                for index in 0..columns {
+                    let value = row.get_ref(index)?;
+                    match value {
+                        ValueRef::Null => digest.update([0]),
+                        ValueRef::Integer(n) => {
+                            digest.update([1]);
+                            digest.update(n.to_le_bytes());
+                        }
+                        ValueRef::Real(n) => {
+                            digest.update([2]);
+                            digest.update(n.to_le_bytes());
+                        }
+                        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
+                            digest.update([if matches!(value, ValueRef::Text(_)) {
+                                3
+                            } else {
+                                4
+                            }]);
+                            digest.update((bytes.len() as u64).to_le_bytes());
+                            digest.update(bytes);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(digest.finalize().into())
+    }
+
+    /// Produce an in-memory SQLite image suitable for portable backups by
+    /// clearing device-local authentication credentials from the snapshot.
+    pub fn export_backup_database_snapshot(&self) -> Result<Vec<u8>> {
+        let snapshot = self.sanitized_snapshot()?;
         let serialized = snapshot.serialize(rusqlite::DatabaseName::Main)?;
         Ok(serialized.to_vec())
     }

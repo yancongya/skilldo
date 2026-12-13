@@ -237,6 +237,12 @@ pub fn run() {
                 }
             });
 
+            let companion = core::desktop_cli_setup::DesktopCliSetup::default();
+            app.manage(companion.clone());
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = companion.set(core::desktop_cli_setup::on_startup());
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -300,6 +306,7 @@ pub fn run() {
             commands::add_custom_scan_dir,
             commands::remove_custom_scan_dir,
             commands::browse_directory_show_hidden,
+            commands::desktop_cli_status,
             commands::get_app_config,
             commands::get_webdav_credential_is_configured,
             commands::save_app_config,
@@ -315,6 +322,14 @@ pub fn run() {
             commands::restore_from_file,
             commands::restore_from_webdav,
             commands::set_webdav_config,
+            commands::preview_profile,
+            commands::apply_profile_preview,
+            commands::registry_list,
+            commands::registry_scan,
+            commands::registry_register,
+            commands::latest_profile_receipt,
+            commands::preview_profile_resume,
+            commands::resume_profile,
             commands::get_profile_sync_status,
             commands::get_device_sync_status,
             commands::pull_device_state,
