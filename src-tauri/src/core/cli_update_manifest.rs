@@ -38,7 +38,9 @@ pub struct VerifiedManifest {
 /// authenticated projection are kept together and cannot be modified by callers.
 pub(crate) struct ExactReleaseProof {
     release: AuthenticatedRelease,
+    #[cfg(any(windows, test))]
     manifest: Vec<u8>,
+    #[cfg(any(windows, test))]
     signature: Vec<u8>,
 }
 
@@ -47,14 +49,17 @@ impl ExactReleaseProof {
         &self.release.version
     }
 
+    #[cfg(any(windows, test))]
     pub(crate) fn asset(&self) -> &CliAsset {
         &self.release.asset
     }
 
+    #[cfg(any(windows, test))]
     pub(crate) fn manifest_bytes(&self) -> &[u8] {
         &self.manifest
     }
 
+    #[cfg(any(windows, test))]
     pub(crate) fn signature_bytes(&self) -> &[u8] {
         &self.signature
     }
@@ -206,7 +211,9 @@ fn verify_exact_with_policy(
     );
     Ok(ExactReleaseProof {
         release,
+        #[cfg(any(windows, test))]
         manifest: raw.to_vec(),
+        #[cfg(any(windows, test))]
         signature: signature.as_bytes().to_vec(),
     })
 }

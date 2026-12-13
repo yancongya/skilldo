@@ -163,6 +163,7 @@ pub(crate) fn fetch_exact_release(expected_version: &str) -> Result<ExactRelease
 
 /// Fetch only the platform binary named and hashed by the authenticated proof.
 /// Recovery code is responsible for deciding which exact release is authorized.
+#[cfg(windows)]
 pub(crate) fn fetch_exact_binary(proof: &ExactReleaseProof) -> Result<Vec<u8>> {
     download_binary(&client()?, proof.version(), proof.asset())
 }
