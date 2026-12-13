@@ -135,6 +135,7 @@ jobs:
           NODE
 
       - name: Import Apple certificate (codesign)
+        if: startsWith(matrix.os, 'macos-')
         shell: bash
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -195,12 +196,12 @@ jobs:
           echo "Target: ${{ matrix.target }}"
           echo "Arch: ${{ matrix.arch }}"
           if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
-            echo "✅ 使用 APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY 进行签名"
+            npm run tauri:build -- --target ${{ matrix.target }} --bundles app,dmg
           else
-            echo "ℹ️ 未配置 APPLE_SIGNING_IDENTITY，构建未签名版本"
-            unset APPLE_SIGNING_IDENTITY
+            echo "No Developer ID configured; applying ad-hoc signing only."
+            printf '%s\n' '{"bundle":{"macOS":{"signingIdentity":"-"}}}' > "$RUNNER_TEMP/skilldo-adhoc.conf.json"
+            npm run tauri:build -- --target ${{ matrix.target }} --bundles app,dmg --config "$RUNNER_TEMP/skilldo-adhoc.conf.json"
           fi
-          npm run tauri:build -- --target ${{ matrix.target }} --bundles app,dmg
           echo "=== Build completed ==="
           ls -la src-tauri/target/${{ matrix.target }}/release/bundle/ || true
 
@@ -219,28 +220,21 @@ jobs:
           echo "=== Build completed ==="
           ls -la src-tauri/target/${{ matrix.target }}/release/bundle/ || true
 
-      - name: Build standalone CLI
+      - name: Verify macOS bundle code signature
+        if: startsWith(matrix.os, 'macos-')
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --manifest-path src-tauri/Cargo.toml --release --bin skilldo --target ${{ matrix.target }}
 
-      - name: Verify codesign (optional)
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -z "${APPLE_CERTIFICATE:-}" ]; then
-            echo "ℹ️ 未配置 APPLE_CERTIFICATE，跳过验签"
-            exit 0
-          fi
           TARGET="${{ matrix.target }}"
-          APP_PATH="$(find "src-tauri/target/${TARGET}/release/bundle" -type d -name "*.app" | head -n 1 || true)"
-          if [ -z "$APP_PATH" ]; then
-            echo "⚠️ 未找到 .app，跳过验签" >&2
-            exit 0
+          APP_PATH="src-tauri/target/${TARGET}/release/bundle/macos/SkillDo.app"
+          if [ ! -d "$APP_PATH" ] || [ ! -x "$APP_PATH/Contents/MacOS/skilldo" ]; then
+            echo "缺少签名验收所需的 SkillDo.app 或配套 CLI" >&2
+            exit 1
           fi
           echo "APP_PATH=$APP_PATH"
           codesign -dv --verbose=4 "$APP_PATH" || true
+          codesign --verify --strict --verbose=2 "$APP_PATH/Contents/MacOS/skilldo"
           codesign --verify --deep --strict --verbose=4 "$APP_PATH"
 
       - name: Prepare macOS Assets
@@ -299,13 +293,20 @@ jobs:
             echo "⚠️ 未找到 macOS .dmg（可选）" >&2
           fi
 
-          CLI="src-tauri/target/${TARGET}/release/skilldo"
+          # The standalone copy must match the bundled (potentially codesigned) CLI.
+          shopt -s nullglob
+          apps=("src-tauri/target/${TARGET}/release/bundle/macos/"*.app)
+          if [ "${#apps[@]}" -ne 1 ]; then
+            echo "Expected exactly one .app for ${TARGET}" >&2
+            exit 1
+          fi
+          CLI="${apps[0]}/Contents/MacOS/skilldo"
           if [ ! -x "${CLI}" ]; then
             echo "❌ 未找到 standalone CLI: ${CLI}" >&2
             exit 1
           fi
           CLI_ARCHIVE="skilldo-cli-macos-${ARCH}.tar.gz"
-          tar -czf "release-assets/${CLI_ARCHIVE}" -C "$(dirname "${CLI}")" skilldo
+          COPYFILE_DISABLE=1 tar --format ustar -czf "release-assets/${CLI_ARCHIVE}" -C "$(dirname "${CLI}")" skilldo
           shasum -a 256 "release-assets/${CLI_ARCHIVE}" > "release-assets/${CLI_ARCHIVE}.sha256"
 
       - name: Prepare Windows Assets
@@ -352,16 +353,12 @@ jobs:
           fi
           cp "${EXE}.sig" "release-assets/${NEW_EXE}.sig"
 
-          CLI="src-tauri/target/${TARGET}/release/skilldo.exe"
-          if [ ! -f "${CLI}" ]; then
-            echo "❌ 未找到 standalone CLI: ${CLI}" >&2
-            exit 1
-          fi
+          # Use the CLI from this exact NSIS installer, not a second Cargo build.
+          CLI_STAGE="$(mktemp -d)"
+          7z e "${EXE}" "-o$(cygpath -m "$CLI_STAGE")" -y skilldo.exe
+          test -s "${CLI_STAGE}/skilldo.exe"
           CLI_ARCHIVE="skilldo-cli-windows-${ARCH}.zip"
-          mkdir -p release-assets/cli-stage
-          cp "${CLI}" release-assets/cli-stage/skilldo.exe
-          (cd release-assets/cli-stage && 7z a -tzip "../${CLI_ARCHIVE}" skilldo.exe)
-          rm -rf release-assets/cli-stage
+          (cd "${CLI_STAGE}" && 7z a -tzip "${GITHUB_WORKSPACE}/release-assets/${CLI_ARCHIVE}" skilldo.exe)
           sha256sum "release-assets/${CLI_ARCHIVE}" > "release-assets/${CLI_ARCHIVE}.sha256"
 
       - name: List prepared assets
@@ -371,7 +368,7 @@ jobs:
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v6
         with:
-          name: release-assets-${{ matrix.arch }}
+          name: release-assets-${{ github.ref_name }}-${{ matrix.arch }}
           path: release-assets/*
           if-no-files-found: error
 
@@ -441,7 +438,7 @@ jobs:
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v6
         with:
-          name: release-assets-linux-x64
+          name: release-assets-${{ github.ref_name }}-linux-x64
           path: release-assets/*
           if-no-files-found: error
 
@@ -458,9 +455,36 @@ jobs:
       - name: Download workflow artifacts
         uses: actions/download-artifact@v7
         with:
-          path: dl
-          pattern: release-assets-*
-          merge-multiple: true
+          path: release-input
+          pattern: release-assets-${{ github.ref_name }}-*
+          merge-multiple: false
+
+      - name: Collect release files without filename collisions
+        env:
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir dl
+          dirs=(release-input/release-assets-"$TAG"-*)
+          if [ "${#dirs[@]}" -ne 5 ]; then
+            echo "Expected five architecture inputs" >&2
+            exit 1
+          fi
+          for dir in "${dirs[@]}"; do
+            test -d "$dir" && test ! -L "$dir" || exit 1
+            files=("$dir"/*)
+            test "${#files[@]}" -gt 0 || exit 1
+            for file in "${files[@]}"; do
+              name=${file##*/}
+              if [ ! -f "$file" ] || [ -L "$file" ] || [ -e "dl/$name" ]; then
+                echo "Unexpected or duplicate release asset: $name" >&2
+                exit 1
+              fi
+              cp -- "$file" "dl/$name"
+            done
+          done
 
       - name: Generate release notes from changelog
         env:
@@ -473,7 +497,7 @@ jobs:
             echo
             echo '**Windows 提示：** 安装时 Windows SmartScreen 可能显示安全提醒，这是未购买商业代码签名证书时的正常现象。请确认安装包来自本仓库的正式 Release。'
             echo
-            echo '**macOS 提示：** 如果 Gatekeeper 阻止首次启动，可执行：`xattr -cr "/Applications/SkillDo.app"`。'
+            echo '**macOS 提示：** 更新资产签名不等于 Apple 公证。未配置 Developer ID 时为临时签名；若 Gatekeeper 拒绝，请勿绕过。'
           } >> release-notes.md
 
       - name: Generate updater.json
@@ -562,6 +586,41 @@ jobs:
 
           cat "$tmp_json"
           mv "$tmp_json" updater.json
+
+      - name: Set up release manifest tools
+        if: ${{ !contains(github.ref_name, '-') }}
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Generate standalone CLI release manifest
+        if: ${{ !contains(github.ref_name, '-') }}
+        env:
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/cli-release.mjs "$TAG" cli-update.json release-input/release-assets-"$TAG"-*
+          for file in release-input/release-assets-"$TAG"-*/skilldo-cli-*; do
+            cmp -- "$file" "dl/${file##*/}"
+          done
+
+      - name: Install release signing tooling
+        if: ${{ !contains(github.ref_name, '-') }}
+        run: npm ci
+
+      - name: Sign standalone CLI release manifest
+        if: ${{ !contains(github.ref_name, '-') }}
+        env:
+          RAW_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/sign-cli-manifest.mjs cli-update.json
+          test -s cli-update.json.sig
+          mv cli-update.json cli-update.json.sig dl/
 
       - name: Create/Update GitHub Release
         uses: softprops/action-gh-release@v3

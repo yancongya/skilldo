@@ -8,6 +8,11 @@ import type {
   GithubTokenStatusDto,
   OriginRules,
   DevicePipelineReportDto,
+  ProfilePreviewDto,
+  ProfileReceiptState,
+  ProfileResumePlanDto,
+  ProfileSyncOptionsDto,
+  ProfileSyncReportDto,
   ToolDirOverride,
   ToolStatusDto,
   WebDavConfigDto,
@@ -59,10 +64,12 @@ type SettingsPageProps = {
   onSaveWebdav: (webdav: WebDavConfigDto) => Promise<void>
   onBackupWebdav: () => Promise<void>
   onListGithubOwners: () => Promise<GithubOwnerEntry[]>
-  onDevicePull: () => Promise<DevicePipelineReportDto>
-  onDevicePublish: () => Promise<DevicePipelineReportDto>
+  onPreviewProfile: (options: ProfileSyncOptionsDto) => Promise<ProfilePreviewDto>
+  profileReceipt: ProfileReceiptState
+  onReadProfileReceipt: () => Promise<void>
+  onPreviewProfileResume: () => Promise<ProfileResumePlanDto>
+  onApplyProfile: (plan: ProfilePreviewDto | ProfileResumePlanDto) => Promise<ProfileSyncReportDto>
   onDeviceStatus: () => Promise<DevicePipelineReportDto>
-  onUpdateSkills: () => Promise<number>
 }
 
 const SettingsPage = ({
@@ -98,10 +105,12 @@ const SettingsPage = ({
   onSaveWebdav,
   onBackupWebdav,
   onListGithubOwners,
-  onDevicePull,
-  onDevicePublish,
+  onPreviewProfile,
+  profileReceipt,
+  onReadProfileReceipt,
+  onPreviewProfileResume,
+  onApplyProfile,
   onDeviceStatus,
-  onUpdateSkills,
 }: SettingsPageProps) => {
   return (
     <div className="settings-page">
@@ -185,10 +194,12 @@ const SettingsPage = ({
           webdavPasswordConfigured={webdavPasswordConfigured}
           onSaveWebdav={onSaveWebdav}
           onBackupWebdav={onBackupWebdav}
-          onDevicePull={onDevicePull}
-          onDevicePublish={onDevicePublish}
+          onPreviewProfile={onPreviewProfile}
+          profileReceipt={profileReceipt}
+          onReadProfileReceipt={onReadProfileReceipt}
+          onPreviewProfileResume={onPreviewProfileResume}
+          onApplyProfile={onApplyProfile}
           onDeviceStatus={onDeviceStatus}
-          onUpdateSkills={onUpdateSkills}
           t={t}
         />
 

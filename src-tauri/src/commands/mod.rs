@@ -1,12 +1,12 @@
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::State;
 
 use crate::core::app_config::{export_config_json, parse_config_json, AppConfig, WebDavConfig};
 use crate::core::backup::{export_full_backup, restore_full_backup, RestoreReport};
+use crate::core::desktop_cli_setup::{self, DesktopCliSetup, DesktopCliStatus};
 use crate::core::device_sync::{device_publish, device_pull, device_status, DevicePipelineReport};
 use crate::core::webdav::{download_backup, upload_backup};
 // The aggregation logic now lives in `core::app_config`; re-export so the rest
@@ -45,9 +45,10 @@ use crate::core::installer::{
 };
 use crate::core::onboarding::{build_onboarding_plan, OnboardingPlan};
 use crate::core::profile_sync::{
-    export_profile_json, import_profile_json, synchronize_profile, ConflictStrategy,
-    ProfileSyncReport,
+    self, export_profile_json, import_profile_json, synchronize_profile, ConflictStrategy,
+    ProfilePreview, ProfileReceipt, ProfileResumePlan, ProfileSyncReport,
 };
+use crate::core::registry::{self, Registration, RegistryList};
 use crate::core::skill_store::{SkillOriginRecord, SkillStore, SkillTargetRecord};
 use crate::core::skills_search::{
     search_skills_online as search_skills_online_core, OnlineSkillResult,
@@ -61,58 +62,6 @@ use crate::core::tool_adapters::{
     resolve_project_path, supports_project_scope,
 };
 
-const FEATURED_SKILLS_CACHE_KEY: &str = "featured_skills_cache";
-const BUNDLED_FEATURED_SKILLS_JSON: &str = include_str!("../../../featured-skills.json");
-const KNOWN_OFFICIAL_SKILL_SOURCES: &[(&str, &str)] = &[
-    (
-        "agents-sdk",
-        "https://github.com/cloudflare/skills/tree/main/skills/agents-sdk",
-    ),
-    (
-        "cloudflare",
-        "https://github.com/cloudflare/skills/tree/main/skills/cloudflare",
-    ),
-    (
-        "cloudflare-email-service",
-        "https://github.com/cloudflare/skills/tree/main/skills/cloudflare-email-service",
-    ),
-    (
-        "cloudflare-one",
-        "https://github.com/cloudflare/skills/tree/main/skills/cloudflare-one",
-    ),
-    (
-        "cloudflare-one-migrations",
-        "https://github.com/cloudflare/skills/tree/main/skills/cloudflare-one-migrations",
-    ),
-    (
-        "durable-objects",
-        "https://github.com/cloudflare/skills/tree/main/skills/durable-objects",
-    ),
-    (
-        "find-skills",
-        "https://github.com/vercel-labs/skills/tree/main/skills/find-skills",
-    ),
-    (
-        "sandbox-sdk",
-        "https://github.com/cloudflare/skills/tree/main/skills/sandbox-sdk",
-    ),
-    (
-        "turnstile-spin",
-        "https://github.com/cloudflare/skills/tree/main/skills/turnstile-spin",
-    ),
-    (
-        "web-perf",
-        "https://github.com/cloudflare/skills/tree/main/skills/web-perf",
-    ),
-    (
-        "workers-best-practices",
-        "https://github.com/cloudflare/skills/tree/main/skills/workers-best-practices",
-    ),
-    (
-        "wrangler",
-        "https://github.com/cloudflare/skills/tree/main/skills/wrangler",
-    ),
-];
 const OFFICIAL_SOURCE_PATTERNS: &[&str] = &[
     "github.com/anthropics/skills",
     "github.com/openai/skills",
@@ -130,19 +79,6 @@ const OFFICIAL_SOURCE_PATTERNS: &[&str] = &[
 // (single source of truth); re-export so the rest of this module keeps using
 // the same names without a second, divergent definition.
 pub use crate::core::app_config::{CustomScanDirEntry, OriginRules};
-
-#[derive(Debug, Deserialize)]
-struct FeaturedSkillsOriginData {
-    skills: Vec<FeaturedSkillOriginEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-struct FeaturedSkillOriginEntry {
-    slug: String,
-    name: String,
-    #[serde(default)]
-    source_url: String,
-}
 
 fn is_tool_available(
     adapter: &crate::core::tool_adapters::ToolAdapter,
@@ -217,42 +153,6 @@ fn matches_my_git_rules(owner: Option<&str>, repo: Option<&str>, rules: &OriginR
         }
     }
     false
-}
-
-fn normalize_skill_key(value: &str) -> String {
-    value.trim().to_lowercase()
-}
-
-fn parse_featured_origin_map(json: &str) -> HashMap<String, String> {
-    let Ok(data) = serde_json::from_str::<FeaturedSkillsOriginData>(json) else {
-        return HashMap::new();
-    };
-
-    let mut out = HashMap::new();
-    for skill in data.skills {
-        if skill.source_url.trim().is_empty() {
-            continue;
-        }
-        out.insert(normalize_skill_key(&skill.name), skill.source_url.clone());
-        out.insert(normalize_skill_key(&skill.slug), skill.source_url);
-    }
-    out
-}
-
-fn featured_origin_map(store: &SkillStore) -> HashMap<String, String> {
-    let mut known = KNOWN_OFFICIAL_SKILL_SOURCES
-        .iter()
-        .map(|(name, source)| (normalize_skill_key(name), (*source).to_string()))
-        .collect::<HashMap<_, _>>();
-    if let Ok(Some(cached)) = store.get_setting(FEATURED_SKILLS_CACHE_KEY) {
-        let cached_map = parse_featured_origin_map(&cached);
-        if !cached_map.is_empty() {
-            known.extend(cached_map);
-            return known;
-        }
-    }
-    known.extend(parse_featured_origin_map(BUNDLED_FEATURED_SKILLS_JSON));
-    known
 }
 
 fn find_git_root(path: &Path) -> Option<PathBuf> {
@@ -339,6 +239,20 @@ fn infer_source_origin(
     central_path: &str,
     rules: &OriginRules,
 ) -> InferredOrigin {
+    if source_type.to_lowercase().contains("package") {
+        return InferredOrigin {
+            origin_kind: "package".to_string(),
+            origin_role: "repository".to_string(),
+            provider: Some("npm".to_string()),
+            remote_url: None,
+            owner: None,
+            repo: None,
+            update_strategy: "package_manual".to_string(),
+            publish_strategy: "none".to_string(),
+            reason: "source_type is package".to_string(),
+        };
+    }
+
     if let Some(source) = source_ref {
         if is_official_source(source) || matches_repo_rule(source, &rules.official_git_repos) {
             let (owner, repo) = parse_github_owner_repo(source);
@@ -402,20 +316,6 @@ fn infer_source_origin(
         };
     }
 
-    if source_type.to_lowercase().contains("package") {
-        return InferredOrigin {
-            origin_kind: "package".to_string(),
-            origin_role: "repository".to_string(),
-            provider: Some("npm".to_string()),
-            remote_url: source_ref.map(str::to_string),
-            owner: None,
-            repo: None,
-            update_strategy: "package_refresh".to_string(),
-            publish_strategy: "none".to_string(),
-            reason: "source_type is package".to_string(),
-        };
-    }
-
     for path in [source_ref, Some(central_path)].into_iter().flatten() {
         let path = PathBuf::from(path);
         if let Some(git_root) = find_git_root(&path) {
@@ -465,12 +365,12 @@ fn infer_source_origin(
             }
             return InferredOrigin {
                 origin_kind: "git".to_string(),
-                origin_role: "repository".to_string(),
+                origin_role: "unknown".to_string(),
                 provider: Some("git".to_string()),
                 remote_url: None,
                 owner: None,
                 repo: None,
-                update_strategy: "git_pull".to_string(),
+                update_strategy: "local_copy".to_string(),
                 publish_strategy: "none".to_string(),
                 reason: "local source path is inside a git repository without origin remote"
                     .to_string(),
@@ -480,7 +380,7 @@ fn infer_source_origin(
 
     InferredOrigin {
         origin_kind: "local".to_string(),
-        origin_role: "mine".to_string(),
+        origin_role: "unknown".to_string(),
         provider: Some("local".to_string()),
         remote_url: None,
         owner: None,
@@ -1489,6 +1389,7 @@ pub async fn unsync_skill_from_tool(
 
 #[derive(Debug, Serialize)]
 pub struct UpdateResultDto {
+    pub changed: bool,
     pub skill_id: String,
     pub name: String,
     pub content_hash: Option<String>,
@@ -1541,11 +1442,17 @@ pub async fn update_managed_skill(
     app: tauri::AppHandle,
     store: State<'_, SkillStore>,
     skillId: String,
+    gitOnly: Option<bool>,
 ) -> Result<UpdateResultDto, String> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let res = update_managed_skill_from_source(&app, &store, &skillId)?;
+        let res = if gitOnly.unwrap_or(false) {
+            crate::core::installer::update_with_scope(&store, &skillId, true)?
+        } else {
+            update_managed_skill_from_source(&app, &store, &skillId)?
+        };
         Ok::<_, anyhow::Error>(UpdateResultDto {
+            changed: res.changed,
             skill_id: res.skill_id,
             name: res.name,
             content_hash: res.content_hash,
@@ -1778,6 +1685,11 @@ pub fn set_origin_rules(
         .set_setting(ORIGIN_RULES_KEY, &json)
         .map_err(format_anyhow_error)?;
     Ok(normalized)
+}
+
+#[tauri::command]
+pub(crate) fn desktop_cli_status(setup: State<'_, DesktopCliSetup>) -> DesktopCliStatus {
+    desktop_cli_setup::snapshot(setup.inner())
 }
 
 // ---------------------------------------------------------------------------
@@ -2142,6 +2054,128 @@ pub async fn set_webdav_config(
     .map_err(format_anyhow_error)
 }
 
+#[tauri::command]
+pub async fn preview_profile(
+    store: State<'_, SkillStore>,
+    strategy: String,
+    apply_deletions: bool,
+) -> Result<ProfilePreview, String> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        profile_sync::preview_profile(&store, apply_deletions, ConflictStrategy::parse(&strategy)?)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(format_anyhow_error)
+}
+
+#[tauri::command]
+pub async fn apply_profile_preview(
+    store: State<'_, SkillStore>,
+    strategy: String,
+    apply_deletions: bool,
+    token: String,
+) -> Result<ProfileSyncReport, String> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        profile_sync::apply_profile_preview(
+            &store,
+            apply_deletions,
+            ConflictStrategy::parse(&strategy)?,
+            &token,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(format_anyhow_error)
+}
+
+#[tauri::command]
+pub async fn registry_list(store: State<'_, SkillStore>) -> Result<RegistryList, String> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || registry::list(&store))
+        .await
+        .map_err(|_| "REGISTRY_LIST_FAILED")?
+        .map_err(|_| "REGISTRY_LIST_FAILED".into())
+}
+
+#[tauri::command]
+pub async fn registry_scan(root: String) -> Result<RegistryList, String> {
+    let root = expand_home_path(&root).map_err(|_| "REGISTRY_INVALID_ROOT")?;
+    if !root.is_absolute() {
+        return Err("REGISTRY_INVALID_ROOT".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || registry::scan(&root))
+        .await
+        .map_err(|_| "REGISTRY_SCAN_FAILED")?
+        .map_err(|_| "REGISTRY_SCAN_FAILED".into())
+}
+
+#[tauri::command]
+pub async fn registry_register(
+    store: State<'_, SkillStore>,
+    path: String,
+) -> Result<Registration, String> {
+    if !Path::new(&path).is_absolute() || path.trim() != path {
+        return Err("REGISTRY_INVALID_PATH".into());
+    }
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || registry::register(&store, Path::new(&path)))
+        .await
+        .map_err(|_| "REGISTRY_REGISTER_FAILED")?
+        .map_err(|_| "REGISTRY_REGISTER_FAILED".into())
+}
+
+#[tauri::command]
+pub async fn latest_profile_receipt(
+    store: State<'_, SkillStore>,
+) -> Result<Option<ProfileReceipt>, String> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || profile_sync::optional_profile_receipt(&store))
+        .await
+        .map_err(|_| "PROFILE_RECEIPT_UNREADABLE")?
+        .map_err(|_| "PROFILE_RECEIPT_UNREADABLE".into())
+}
+
+fn resume_error(error: anyhow::Error) -> String {
+    let message = error.to_string();
+    if message.starts_with("Profile resume is stale")
+        || message.starts_with("Profile receipt changed")
+    {
+        "PROFILE_RESUME_STALE"
+    } else if message.starts_with("WebDAV endpoint changed") || message.starts_with("Profile ID ") {
+        "PROFILE_RESUME_BINDING"
+    } else if message.starts_with("PROFILE_REMOTE_CONFLICT|") {
+        "PROFILE_REMOTE_CONFLICT"
+    } else {
+        "PROFILE_RESUME_FAILED"
+    }
+    .into()
+}
+
+#[tauri::command]
+pub async fn preview_profile_resume(
+    store: State<'_, SkillStore>,
+) -> Result<ProfileResumePlan, String> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || profile_sync::preview_profile_resume(&store))
+        .await
+        .map_err(|_| "PROFILE_RESUME_FAILED")?
+        .map_err(resume_error)
+}
+
+#[tauri::command]
+pub async fn resume_profile(
+    store: State<'_, SkillStore>,
+    token: String,
+) -> Result<ProfileSyncReport, String> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || profile_sync::resume_profile(&store, &token))
+        .await
+        .map_err(|_| "PROFILE_RESUME_FAILED")?
+        .map_err(resume_error)
+}
+
 /// Compare the local desired state with the remote WebDAV Profile.
 #[tauri::command]
 pub async fn get_profile_sync_status(
@@ -2366,7 +2400,7 @@ fn manual_origin_record(
             base.origin_kind = "package".to_string();
             base.origin_role = "repository".to_string();
             base.provider = Some("npm".to_string());
-            base.update_strategy = "package_refresh".to_string();
+            base.update_strategy = "package_manual".to_string();
             base.publish_strategy = "none".to_string();
         }
         "local" => {
@@ -2731,29 +2765,15 @@ fn now_ms() -> i64 {
 fn get_managed_skills_impl(store: &SkillStore) -> Result<Vec<ManagedSkillDto>, String> {
     let skills = store.list_skills().map_err(|err| err.to_string())?;
     let rules = get_origin_rules_impl(store).map_err(|err| err.to_string())?;
-    let featured_sources = featured_origin_map(store);
     Ok(skills
         .into_iter()
         .map(|mut skill| {
-            let origin = match store.get_skill_origin(&skill.id) {
+            if skill.source_type == "package" {
+                skill.source_ref = skill.source_ref.as_deref().and_then(registry::safe_package);
+            }
+            let mut origin = match store.get_skill_origin(&skill.id) {
                 Ok(Some(origin)) if origin.manual_override => origin,
                 _ => {
-                    let featured_source = featured_sources
-                        .get(&normalize_skill_key(&skill.name))
-                        .filter(|source| {
-                            skill.source_type == "local"
-                                && !skill.source_ref.as_deref().is_some_and(|source_ref| {
-                                    normalize_source_ref(source_ref)
-                                        == normalize_source_ref(source.as_str())
-                                })
-                        })
-                        .cloned();
-                    if let Some(source_url) = featured_source {
-                        skill.source_type = "git".to_string();
-                        skill.source_ref = Some(source_url);
-                        skill.source_subpath = None;
-                        let _ = store.upsert_skill(&skill);
-                    }
                     let inferred = infer_source_origin(
                         &skill.source_type,
                         skill.source_ref.as_deref(),
@@ -2780,6 +2800,13 @@ fn get_managed_skills_impl(store: &SkillStore) -> Result<Vec<ManagedSkillDto>, S
                     record
                 }
             };
+            // A manual display override does not turn a generator into an executable update source.
+            if skill.source_type == "package" {
+                origin.origin_kind = "package".into();
+                origin.update_strategy = "package_manual".into();
+                origin.publish_strategy = "none".into();
+                origin.remote_url = None;
+            }
             let source_origin = match (origin.origin_kind.as_str(), origin.origin_role.as_str()) {
                 ("official", _) | (_, "official") => "official",
                 ("git", "owned") | ("git", "mine") => "my_git",

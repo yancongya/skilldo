@@ -13,7 +13,7 @@
 
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, ExitCode};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -26,16 +26,20 @@ use crate::core::app_config::{
 use crate::core::backup::{export_full_backup, restore_full_backup, RestoreReport};
 use crate::core::credential_migration::migrate_legacy_credentials;
 use crate::core::credentials::{BwVaultCredentialProvider, CredentialProvider, GITHUB_TOKEN_ALIAS};
-use crate::core::device_sync::{device_publish, device_pull, device_status, DevicePipelineReport};
+use crate::core::device_sync::{
+    device_publish, device_pull, device_status, device_status_uninitialized, DevicePipelineReport,
+};
 use crate::core::explore_sources::{self, ExploreSourceConfig};
 use crate::core::github_auth::compute_github_token_status;
 use crate::core::github_publish::RepoNameStrategy;
 use crate::core::installer;
 use crate::core::profile_sync::{
-    check_profile_connection, export_profile_json, import_profile_json, synchronize_profile,
-    ConflictStrategy, ProfileSyncReport,
+    apply_profile_preview, check_profile_connection, export_profile_with_report,
+    import_profile_json, latest_profile_receipt, preview_profile, preview_profile_resume,
+    resume_profile, synchronize_profile, ConflictStrategy, ProfileStep, ProfileSyncReport,
 };
 use crate::core::project_skills::{inspect_project, remember_project_path};
+use crate::core::registry;
 use crate::core::skill_store::{default_db_path_cli, SkillOriginRecord, SkillStore};
 use crate::core::source_repair::{
     migrate_git_origin_override, repair_skill_source, repair_skill_sources,
@@ -64,6 +68,11 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Inspect local and managed Skills without installing or updating them.
+    Registry {
+        #[command(subcommand)]
+        action: RegistryAction,
+    },
     /// List skills currently managed by SkillDo.
     List {
         /// Filter by syncability: all | syncable | local.
@@ -125,12 +134,33 @@ enum Commands {
         #[arg(long)]
         project_path: Option<String>,
     },
+    /// Check or apply a signed update to the SkillDo CLI itself.
+    SelfUpdate {
+        /// Read release metadata without downloading or installing a binary.
+        #[arg(long, required_unless_present_any = ["apply", "resume", "cancel", "status", "claim"], conflicts_with_all = ["apply", "resume", "cancel", "status", "claim"])]
+        check: bool,
+        /// Explicitly submit an update for an owned Windows CLI; do not change Skills.
+        #[arg(long, conflicts_with_all = ["resume", "cancel", "status", "claim"])]
+        apply: bool,
+        /// Finish an already-switched Windows update using its submitted transaction ID.
+        #[arg(long, value_name = "TRANSACTION", conflicts_with_all = ["cancel", "status", "claim"])]
+        resume: Option<String>,
+        /// Cancel a verified, not-yet-switched Windows transaction without replacing the CLI.
+        #[arg(long, value_name = "TRANSACTION", conflicts_with_all = ["status", "claim"])]
+        cancel: Option<String>,
+        /// Read the authenticated pending transaction, if any, without changing files.
+        #[arg(long, conflicts_with = "claim")]
+        status: bool,
+        /// Verify a standard Windows standalone CLI before enabling its owned upgrade path.
+        #[arg(long)]
+        claim: bool,
+    },
     /// Update a skill from its source.
     Update {
         /// Skill ID or name to update.
         #[arg(long)]
         skill: Option<String>,
-        /// Update all skills (overrides --skill).
+        /// Update managed Git copies only; never run package generators or overwrite developer checkouts.
         #[arg(long, default_value_t = false)]
         all: bool,
         /// Skip confirmation prompts (agent mode).
@@ -146,6 +176,19 @@ enum Commands {
         #[arg(long)]
         path: PathBuf,
         /// Confirm changing this Skill's source metadata to the local directory.
+        #[arg(long, default_value_t = false)]
+        yes: bool,
+    },
+    /// Link a skill to a live external development directory (no copying).
+    LinkLocal {
+        /// Target skill name or ID. Defaults to the source directory name.
+        /// Existing skills are converted in place; unknown names create a skill.
+        #[arg(long)]
+        skill: Option<String>,
+        /// Directory containing the authoritative SKILL.md.
+        #[arg(long)]
+        path: PathBuf,
+        /// Confirm replacing the central copy with a live link.
         #[arg(long, default_value_t = false)]
         yes: bool,
     },
@@ -241,6 +284,22 @@ enum Commands {
     Repair {
         #[command(subcommand)]
         action: RepairAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum RegistryAction {
+    /// List registered directories and existing managed Skills.
+    List,
+    /// Find Skills under an explicit root; never registers them. Depth 6, 10,000 entries, 512 Skills.
+    Scan {
+        #[arg(long)]
+        root: PathBuf,
+    },
+    /// Remember one directory locally without moving, deploying or updating it.
+    Register {
+        #[arg(long)]
+        path: PathBuf,
     },
 }
 
@@ -415,12 +474,39 @@ enum ProfileAction {
     Check,
     /// Compare local and remote profiles without changing either side.
     Status,
-    /// Merge and upload the Profile; refresh upstream Skills only with --update-skills.
+    /// Preview WebDAV synchronization without changing either side.
+    Preview {
+        #[arg(long, default_value = "abort", value_parser = ["abort", "local", "remote"])]
+        strategy: String,
+        /// Include deletions in the proposed changes.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Apply the matching preview only if the local and remote state still match.
+    Apply {
+        /// Token printed by profile preview, using the same --strategy and --yes options.
+        #[arg(long)]
+        token: String,
+        #[arg(long, default_value = "abort", value_parser = ["abort", "local", "remote"])]
+        strategy: String,
+        /// Apply deletions included in the preview.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Read the latest local guarded execution receipt. No network request.
+    Receipt,
+    /// Check the latest receipt against local files and WebDAV; only --token confirms a retry.
+    Resume {
+        /// A fresh token from profile resume. The original conflict and deletion scope is fixed.
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Merge and upload the Profile without updating upstream Skills.
     Sync {
         /// Also apply deletions propagated from another computer.
         #[arg(long, default_value_t = false)]
         yes: bool,
-        /// Also update Git-backed Skills from their upstream sources.
+        /// Unsupported; run skilldo update --skill <name> separately.
         #[arg(long, default_value_t = false)]
         update_skills: bool,
     },
@@ -454,6 +540,7 @@ enum ProfileAction {
 #[derive(Subcommand)]
 enum DeviceAction {
     /// Inspect local, repository, and WebDAV state without changing it.
+    /// An absent database is reported as partial; unsupported schemas are not migrated.
     Status,
     /// Pull the WebDAV Profile and apply repository/package/config changes.
     Pull {
@@ -466,7 +553,7 @@ enum DeviceAction {
         /// Allow Git commits and pushes for owned repositories.
         #[arg(long, default_value_t = false)]
         yes: bool,
-        /// Also update Git-backed Skills from their upstream sources.
+        /// Unsupported; run skilldo update --skill <name> separately.
         #[arg(long, default_value_t = false)]
         update_skills: bool,
     },
@@ -541,7 +628,18 @@ impl log::Log for CliLogger {
 static CLI_LOGGER: CliLogger = CliLogger;
 
 /// Entry point invoked from the `skilldo` binary.
-pub fn run() {
+pub fn run() -> ExitCode {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(
+            crate::core::cli_self_update::HELPER_MODE,
+        ))
+    {
+        return match crate::core::cli_self_update::run_windows_update_helper() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     let _ = log::set_logger(&CLI_LOGGER);
     log::set_max_level(log::LevelFilter::Warn);
     let wants_json = std::env::args().any(|arg| arg == "--json");
@@ -554,7 +652,7 @@ pub fn run() {
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
             ) {
                 print!("{error}");
-                return;
+                return ExitCode::SUCCESS;
             }
             if wants_json {
                 let output = serde_json::json!({
@@ -565,10 +663,10 @@ pub fn run() {
             } else {
                 let _ = error.print();
             }
-            std::process::exit(2);
+            return ExitCode::from(2);
         }
     };
-    if let Err(err) = execute(cli) {
+    execute(cli).unwrap_or_else(|err| {
         if wants_json {
             let output = serde_json::json!({
                 "ok": false,
@@ -578,8 +676,8 @@ pub fn run() {
         } else {
             eprintln!("error: {:#}", err);
         }
-        std::process::exit(1);
-    }
+        ExitCode::FAILURE
+    })
 }
 
 fn open_store(db: Option<&PathBuf>) -> Result<SkillStore> {
@@ -599,10 +697,91 @@ fn open_store(db: Option<&PathBuf>) -> Result<SkillStore> {
     Ok(store)
 }
 
-fn execute(cli: Cli) -> Result<()> {
-    let store = open_store(cli.db.as_ref())?;
+fn read_only_db_path(db: Option<&PathBuf>) -> Result<PathBuf> {
+    // default_db_path_cli and open_store can create directories or migrate a legacy database.
+    Ok(match db {
+        Some(path) => path.clone(),
+        None => dirs::data_dir()
+            .context("failed to resolve user data dir")?
+            .join(crate::core::skill_store::APP_IDENTIFIER)
+            .join("skills_hub.db"),
+    })
+}
+
+fn open_existing_profile_store(db: Option<&PathBuf>) -> Result<SkillStore> {
+    use crate::core::skill_store::SCHEMA_VERSION;
+    use rusqlite::{Connection, OpenFlags};
+
+    let path = read_only_db_path(db)?;
+    let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .context("Profile preview/apply requires an initialized SkillDo database")?;
+    let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version != SCHEMA_VERSION {
+        anyhow::bail!("Profile preview/apply requires the current SkillDo database schema");
+    }
+    Ok(SkillStore::new(path))
+}
+
+fn execute(cli: Cli) -> Result<ExitCode> {
+    if let Commands::SelfUpdate {
+        check,
+        apply,
+        resume,
+        cancel,
+        status,
+        claim,
+    } = &cli.command
+    {
+        return if *check {
+            cmd_self_update_check(cli.json)
+        } else if *apply {
+            cmd_self_update_apply(cli.json)
+        } else if let Some(transaction) = resume {
+            cmd_self_update_resume(transaction, cli.json)
+        } else if let Some(transaction) = cancel {
+            cmd_self_update_cancel(transaction, cli.json)
+        } else if *status {
+            cmd_self_update_status(cli.json)
+        } else if *claim {
+            cmd_self_update_claim(cli.json)
+        } else {
+            anyhow::bail!("Expected a self-update action")
+        };
+    }
+    if matches!(
+        &cli.command,
+        Commands::Device {
+            action: DeviceAction::Status
+        }
+    ) {
+        let report = match SkillStore::open_device_diagnostics(read_only_db_path(cli.db.as_ref())?)?
+        {
+            Some(snapshot) => device_status(&snapshot)?,
+            None => device_status_uninitialized(),
+        };
+        print_device_report(&report, cli.json)?;
+        return Ok(device_exit_code(&report));
+    }
+
+    let store = if matches!(&cli.command, Commands::Registry { .. }) {
+        SkillStore::new(read_only_db_path(cli.db.as_ref())?)
+    } else if matches!(
+        &cli.command,
+        Commands::Profile {
+            action: ProfileAction::Preview { .. }
+                | ProfileAction::Apply { .. }
+                | ProfileAction::Receipt
+                | ProfileAction::Resume { .. }
+        }
+    ) {
+        open_existing_profile_store(cli.db.as_ref())?
+    } else {
+        open_store(cli.db.as_ref())?
+    };
 
     match cli.command {
+        Commands::SelfUpdate { .. } => unreachable!("self-update skips the Skill database"),
+        Commands::Registry { action } => cmd_registry(&store, action, cli.json),
         Commands::List { filter } => cmd_list(&store, &filter, cli.json),
         Commands::Status => cmd_status(cli.json),
         Commands::Explore { query } => cmd_explore(&store, query, cli.json),
@@ -682,34 +861,92 @@ fn execute(cli: Cli) -> Result<()> {
             BackupTarget::Webdav => cmd_backup_webdav(&store, cli.json),
         },
         Commands::Restore { target } => match target {
-            RestoreTarget::File { path } => cmd_restore_file(&store, &path, cli.json),
-            RestoreTarget::Webdav => cmd_restore_webdav(&store, cli.json),
+            RestoreTarget::File { path } => return cmd_restore_file(&store, &path, cli.json),
+            RestoreTarget::Webdav => return cmd_restore_webdav(&store, cli.json),
         },
         Commands::Profile { action } => match action {
             ProfileAction::Check => cmd_profile_check(&store, cli.json),
             ProfileAction::Status => cmd_profile_status(&store, cli.json),
+            ProfileAction::Preview { strategy, yes } => {
+                cmd_profile_preview(&store, ConflictStrategy::parse(&strategy)?, yes, cli.json)
+            }
+            ProfileAction::Apply {
+                token,
+                strategy,
+                yes,
+            } => {
+                let report = apply_profile_preview(
+                    &store,
+                    yes,
+                    ConflictStrategy::parse(&strategy)?,
+                    &token,
+                )?;
+                return finish_profile_change(&report, cli.json);
+            }
+            ProfileAction::Receipt => {
+                let receipt = latest_profile_receipt(&store)?;
+                if cli.json {
+                    print_json(&receipt)
+                } else {
+                    println!(
+                        "Latest Profile execution: {} (attempt {}) strategy={} deletions={}",
+                        receipt.run_id, receipt.attempt, receipt.strategy, receipt.apply_deletions
+                    );
+                    print_profile_steps(&receipt.steps);
+                    Ok(())
+                }
+            }
+            ProfileAction::Resume { token: Some(token) } => {
+                return finish_profile_change(&resume_profile(&store, &token)?, cli.json);
+            }
+            ProfileAction::Resume { token: None } => {
+                let plan = preview_profile_resume(&store)?;
+                if cli.json {
+                    print_json(&plan)
+                } else {
+                    println!(
+                        "Remaining steps: {} strategy={} deletions={}",
+                        plan.run_id, plan.strategy, plan.apply_deletions
+                    );
+                    if plan.reconciled_upload {
+                        println!("  WebDAV already contains the exact upload; no resend.");
+                    }
+                    print_profile_steps(&plan.steps);
+                    for reason in plan.blockers {
+                        println!("  blocked: {reason}");
+                    }
+                    if let Some(token) = plan.token {
+                        println!("Token: {token}");
+                    }
+                    Ok(())
+                }
+            }
             ProfileAction::Sync { yes, update_skills } => {
-                cmd_profile_sync(&store, yes, update_skills, cli.json)
+                return cmd_profile_sync(&store, yes, update_skills, cli.json);
             }
             ProfileAction::Export { path } => cmd_profile_export(&store, &path, cli.json),
             ProfileAction::Import {
                 path,
                 strategy,
                 yes,
-            } => cmd_profile_import(&store, &path, &strategy, yes, cli.json),
+            } => return cmd_profile_import(&store, &path, &strategy, yes, cli.json),
             ProfileAction::Resolve { strategy, yes } => {
-                cmd_profile_resolve(&store, &strategy, yes, cli.json)
+                return cmd_profile_resolve(&store, &strategy, yes, cli.json);
             }
         },
-        Commands::Device { action } => match action {
-            DeviceAction::Status => cmd_device(&store, device_status(&store)?, cli.json),
-            DeviceAction::Pull { yes } => cmd_device(&store, device_pull(&store, yes)?, cli.json),
-            DeviceAction::Publish { yes, update_skills } => cmd_device(
-                &store,
-                device_publish(&store, yes, update_skills)?,
-                cli.json,
-            ),
-        },
+        Commands::Device { action } => {
+            let report = match action {
+                DeviceAction::Status => {
+                    unreachable!("status diagnostics skip database initialization")
+                }
+                DeviceAction::Pull { yes } => device_pull(&store, yes),
+                DeviceAction::Publish { yes, update_skills } => {
+                    device_publish(&store, yes, update_skills)
+                }
+            }?;
+            print_device_report(&report, cli.json)?;
+            return Ok(device_exit_code(&report));
+        }
         Commands::Repair { action } => match action {
             RepairAction::Sources { apply } => cmd_repair_sources(&store, apply, cli.json),
             RepairAction::Source {
@@ -734,6 +971,9 @@ fn execute(cli: Cli) -> Result<()> {
         Commands::Install { url, name, yes } => cmd_install(&store, &url, name, yes, cli.json),
         Commands::TrackLocal { skill, path, yes } => {
             cmd_track_local(&store, &skill, &path, yes, cli.json)
+        }
+        Commands::LinkLocal { skill, path, yes } => {
+            cmd_link_local(&store, skill.as_deref(), &path, yes, cli.json)
         }
         Commands::Sync {
             skill,
@@ -762,7 +1002,7 @@ fn execute(cli: Cli) -> Result<()> {
             cli.json,
         ),
         Commands::Update { skill, all, yes } => {
-            cmd_update(&store, skill.as_deref(), all, yes, cli.json)
+            return cmd_update(&store, skill.as_deref(), all, yes, cli.json);
         }
         Commands::Delete { skill, yes } => cmd_delete(&store, &skill, yes, cli.json),
         Commands::Push {
@@ -787,7 +1027,56 @@ fn execute(cli: Cli) -> Result<()> {
             yes,
             cli.json,
         ),
+    }?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_registry(store: &SkillStore, action: RegistryAction, json: bool) -> Result<()> {
+    let inventory = match action {
+        RegistryAction::List => registry::list(store)?,
+        RegistryAction::Scan { root } => registry::scan(&root)?,
+        RegistryAction::Register { path } => {
+            let registration = registry::register(store, &path)?;
+            if json {
+                return print_json(&registration);
+            }
+            let status = if registration.added {
+                "Registered"
+            } else {
+                "Already registered"
+            };
+            println!("{status} locally: {}", registration.instance.path.display());
+            return Ok(());
+        }
+    };
+    if json {
+        return print_json(&inventory);
     }
+    println!(
+        "{} Skill instances ({} skipped, truncated: {})",
+        inventory.instances.len(),
+        inventory.skipped,
+        inventory.truncated
+    );
+    for item in inventory.instances {
+        println!(
+            "{} [{}; {}] {}",
+            item.name,
+            item.state,
+            item.evidence,
+            item.path.display()
+        );
+        if let Some(source) = item.group_key.or(item.package) {
+            println!("  {source}");
+        }
+        for target in item.targets {
+            println!(
+                "  {} ({}) {}: {}",
+                target.tool, target.scope, target.state, target.path
+            );
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -885,6 +1174,21 @@ struct CliUpdateResult {
     previous_revision: Option<String>,
     new_revision: Option<String>,
     updated_targets: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CliLinkLocalResult {
+    success: bool,
+    skill_id: String,
+    name: String,
+    central_path: String,
+    source_path: String,
+    backup_path: Option<String>,
+    created: bool,
+    linked: bool,
 }
 
 #[derive(Serialize)]
@@ -917,7 +1221,10 @@ fn cmd_list(store: &SkillStore, filter: &str, json: bool) -> Result<()> {
         .list_skills()
         .context("failed to list managed skills")?;
     let mut skills = Vec::with_capacity(records.len());
-    for rec in records {
+    for mut rec in records {
+        if rec.source_type == "package" {
+            rec.source_ref = rec.source_ref.as_deref().and_then(registry::safe_package);
+        }
         let syncable = rec.source_type == "git" || rec.source_type == "package";
         // Apply the `--filter` argument.
         match filter {
@@ -939,7 +1246,9 @@ fn cmd_list(store: &SkillStore, filter: &str, json: bool) -> Result<()> {
             );
             CliSkillOrigin {
                 kind: rec.source_type.clone(),
-                role: if rec.source_type == "local" || is_current {
+                role: if rec.source_type == "local" {
+                    "unknown"
+                } else if is_current {
                     "mine"
                 } else {
                     "repository"
@@ -961,7 +1270,7 @@ fn cmd_list(store: &SkillStore, filter: &str, json: bool) -> Result<()> {
                 update_strategy: if rec.source_type == "git" {
                     "git_pull"
                 } else if rec.source_type == "package" {
-                    "package_refresh"
+                    "package_manual"
                 } else {
                     "local_copy"
                 }
@@ -976,7 +1285,7 @@ fn cmd_list(store: &SkillStore, filter: &str, json: bool) -> Result<()> {
                 reason: Some("derived from Skill source metadata for CLI output".to_string()),
             }
         });
-        let origin = origin_record
+        let mut origin = origin_record
             .as_ref()
             .map(|item| CliSkillOrigin {
                 kind: item.origin_kind.clone(),
@@ -993,6 +1302,21 @@ fn cmd_list(store: &SkillStore, filter: &str, json: bool) -> Result<()> {
                 reason: item.reason.clone(),
             })
             .or(fallback_origin);
+        if let Some(origin) = &mut origin {
+            if rec.source_type == "package" {
+                origin.kind = "package".into();
+                origin.remote_url = None;
+                origin.update_strategy = "package_manual".into();
+                origin.publish_strategy = "none".into();
+            } else if rec.source_type == "local"
+                && !origin.manual_override
+                && origin.remote_url.is_none()
+            {
+                origin.role = "unknown".into();
+                origin.update_strategy = "local_copy".into();
+                origin.publish_strategy = "none".into();
+            }
+        }
         let package_author = if rec.source_type == "package" {
             rec.source_ref.as_deref().and_then(|source| {
                 source
@@ -1262,7 +1586,9 @@ fn canonical_config_key(key: &str) -> String {
 fn config_set_value(cfg: &mut AppConfig, key: &str, value: &str) -> Result<()> {
     let canonical = canonical_config_key(key);
     if matches!(canonical.as_str(), "githubToken" | "webdav.password") {
-        anyhow::bail!("凭据不能通过通用配置写入；GitHub 使用 `skilldo github token-set --stdin`，WebDAV 请在应用设置中保存");
+        anyhow::bail!(
+            "凭据不能通过通用配置写入；GitHub 使用 `skilldo github token-set --stdin`，WebDAV 请在应用设置中保存"
+        );
     }
     if key.starts_with("webdav.") && cfg.webdav.is_none() {
         cfg.webdav = Some(WebDavConfig::default());
@@ -1813,27 +2139,28 @@ fn cmd_backup_webdav(store: &SkillStore, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_restore_file(store: &SkillStore, path: &str, json: bool) -> Result<()> {
+fn cmd_restore_file(store: &SkillStore, path: &str, json: bool) -> Result<ExitCode> {
     let raw = std::fs::read_to_string(path).with_context(|| format!("读取文件失败: {path}"))?;
-    let report = restore_full_backup(store, &raw)?;
-    if json {
-        print_json(&report)?;
-    } else {
-        print_restore_report(&report);
-    }
-    Ok(())
+    finish_restore(&restore_full_backup(store, &raw)?, json)
 }
 
-fn cmd_restore_webdav(store: &SkillStore, json: bool) -> Result<()> {
+fn cmd_restore_webdav(store: &SkillStore, json: bool) -> Result<ExitCode> {
     let wd = load_webdav_cfg(store)?;
     let raw = download_backup(&wd)?;
-    let report = restore_full_backup(store, &raw)?;
+    finish_restore(&restore_full_backup(store, &raw)?, json)
+}
+
+fn finish_restore(report: &RestoreReport, json: bool) -> Result<ExitCode> {
     if json {
-        print_json(&report)?;
+        print_json(report)?;
     } else {
-        print_restore_report(&report);
+        print_restore_report(report);
     }
-    Ok(())
+    Ok(if report.failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    })
 }
 
 fn print_restore_report(report: &RestoreReport) {
@@ -1883,26 +2210,119 @@ fn print_profile_report(report: &ProfileSyncReport) {
     }
 }
 
-fn cmd_device(_store: &SkillStore, report: DevicePipelineReport, json: bool) -> Result<()> {
+fn device_exit_code(report: &DevicePipelineReport) -> ExitCode {
+    if report.mode == "status" {
+        return ExitCode::SUCCESS;
+    }
+    if report.state == "conflict" {
+        ExitCode::from(3)
+    } else if report.state == "partial" || !report.failures.is_empty() {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn print_device_report(report: &DevicePipelineReport, json: bool) -> Result<()> {
     if json {
-        return print_json(&report);
+        return print_json(report);
     }
     println!("Device {}: {}", report.mode, report.state);
     for item in &report.stages {
         println!("  [{}] {}: {}", item.status, item.id, item.message);
     }
     println!(
-        "pushable={} dirty={} pullable={} local-only={} pushed={} failures={}",
+        "pushable={} dirty={} {}={} local-only={} pushed={} failures={}",
         report.pushable_repositories,
         report.dirty_repositories,
+        if report.mode == "status" {
+            "non-local"
+        } else {
+            "pullable"
+        },
         report.pullable_skills,
         report.local_only_skills.len(),
         report.pushed.len(),
         report.failures.len()
     );
+    if let Some(diagnostics) = &report.diagnostics {
+        println!(
+            "  WebDAV Profile: {}",
+            match diagnostics.webdav {
+                "checked" => "checked",
+                "not_configured" => "not configured",
+                "not_checked" => "not checked",
+                _ => "could not check",
+            }
+        );
+        if diagnostics.remote_versions_unverified > 0 {
+            println!(
+                "  Remote versions not verified: {} skill(s)",
+                diagnostics.remote_versions_unverified
+            );
+        }
+        for issue in &diagnostics.issues {
+            let label = match issue.code {
+                "source_missing" => "Source directory missing",
+                "source_unknown" => "Source directory not recorded",
+                "central_missing" => "Central content missing",
+                "agent_link_broken" => "Agent link broken",
+                "agent_copy_missing" => "Agent copy missing",
+                _ => "Path could not be inspected",
+            };
+            match &issue.tool {
+                Some(tool) => println!("  ! {} ({tool}): {label}", issue.skill_name),
+                None => println!("  ! {}: {label}", issue.skill_name),
+            }
+        }
+    }
     for (name, error) in &report.failures {
         println!("  ! {name}: {error}");
     }
+    Ok(())
+}
+
+fn print_profile_steps(steps: &[ProfileStep]) {
+    for step in steps {
+        println!(
+            "  {:?} {} {}: {:?}",
+            step.kind, step.name, step.tool, step.status
+        );
+    }
+}
+
+fn cmd_profile_preview(
+    store: &SkillStore,
+    strategy: ConflictStrategy,
+    yes: bool,
+    json: bool,
+) -> Result<()> {
+    let plan = preview_profile(store, yes, strategy)?;
+    if json {
+        return print_json(&plan);
+    }
+    println!(
+        "Profile preview: strategy={} deletions={} upload={}",
+        plan.strategy, plan.apply_deletions, plan.will_upload
+    );
+    for field in &plan.config_changes {
+        println!("  config: {field}");
+    }
+    for (label, items) in [
+        ("install (verify Git lock at apply)", &plan.installs),
+        ("metadata", &plan.metadata_changes),
+        ("add target", &plan.target_adds),
+        ("refresh target", &plan.target_refreshes),
+        ("remove target", &plan.target_removals),
+        ("delete", &plan.deletions),
+        ("pending deletion", &plan.pending_deletions),
+        ("blocked", &plan.blockers),
+    ] {
+        for item in items {
+            println!("  {label}: {item}");
+        }
+    }
+    println!("Token: {}", plan.token);
     Ok(())
 }
 
@@ -1930,12 +2350,27 @@ fn cmd_profile_check(store: &SkillStore, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn finish_profile_change(report: &ProfileSyncReport, json: bool) -> Result<ExitCode> {
+    if json {
+        print_json(report)?;
+    } else {
+        print_profile_report(report);
+    }
+    if !report.conflicts_resolved && !report.conflicts.is_empty() {
+        return Ok(ExitCode::from(3));
+    }
+    if !report.failures.is_empty() {
+        return Ok(ExitCode::from(2));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn cmd_profile_sync(
     store: &SkillStore,
     apply_deletions: bool,
     update_skills: bool,
     json: bool,
-) -> Result<()> {
+) -> Result<ExitCode> {
     let report = synchronize_profile(
         store,
         false,
@@ -1943,21 +2378,24 @@ fn cmd_profile_sync(
         update_skills,
         ConflictStrategy::Abort,
     )?;
-    if json {
-        print_json(&report)
-    } else {
-        print_profile_report(&report);
-        Ok(())
-    }
+    finish_profile_change(&report, json)
 }
 
 fn cmd_profile_export(store: &SkillStore, path: &str, json: bool) -> Result<()> {
-    let profile = export_profile_json(store)?;
+    let (profile, exported, excluded) = export_profile_with_report(store)?;
     std::fs::write(path, profile).with_context(|| format!("写入 Profile 失败: {path}"))?;
     if json {
-        print_json(&serde_json::json!({"ok": true, "path": path}))
+        print_json(&serde_json::json!({
+            "ok": true,
+            "path": path,
+            "exportedSkills": exported,
+            "excludedLocalSkills": excluded,
+        }))
     } else {
         println!("Profile 已导出到 {path}");
+        if excluded > 0 {
+            println!("已导出 {exported} 个 Skill；{excluded} 个仅保留在本机（包括本机来源、含凭证或自定义命令的来源）。");
+        }
         Ok(())
     }
 }
@@ -1968,7 +2406,7 @@ fn cmd_profile_import(
     strategy: &str,
     apply_deletions: bool,
     json: bool,
-) -> Result<()> {
+) -> Result<ExitCode> {
     let raw =
         std::fs::read_to_string(path).with_context(|| format!("读取 Profile 失败: {path}"))?;
     let report = import_profile_json(
@@ -1977,12 +2415,7 @@ fn cmd_profile_import(
         ConflictStrategy::parse(strategy)?,
         apply_deletions,
     )?;
-    if json {
-        print_json(&report)
-    } else {
-        print_profile_report(&report);
-        Ok(())
-    }
+    finish_profile_change(&report, json)
 }
 
 fn cmd_profile_resolve(
@@ -1990,7 +2423,7 @@ fn cmd_profile_resolve(
     strategy: &str,
     apply_deletions: bool,
     json: bool,
-) -> Result<()> {
+) -> Result<ExitCode> {
     let report = synchronize_profile(
         store,
         false,
@@ -1998,12 +2431,7 @@ fn cmd_profile_resolve(
         false,
         ConflictStrategy::parse(strategy)?,
     )?;
-    if json {
-        print_json(&report)
-    } else {
-        print_profile_report(&report);
-        Ok(())
-    }
+    finish_profile_change(&report, json)
 }
 
 fn cmd_repair_sources(store: &SkillStore, apply: bool, json: bool) -> Result<()> {
@@ -2193,6 +2621,74 @@ fn cmd_install(
     Ok(())
 }
 
+fn cmd_link_local(
+    store: &SkillStore,
+    skill: Option<&str>,
+    source_path: &std::path::Path,
+    yes: bool,
+    json: bool,
+) -> Result<()> {
+    if !source_path.is_dir() {
+        anyhow::bail!("development directory not found: {:?}", source_path);
+    }
+    if !yes {
+        eprintln!(
+            "About to link {} to the live development directory {}.",
+            skill.unwrap_or("a new skill"),
+            source_path.display()
+        );
+        eprintln!(
+            "The central entry becomes a link; edits there will reach every synced agent immediately."
+        );
+        eprint!("Continue? [y/N] ");
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input)?;
+        if !input.trim().eq_ignore_ascii_case("y") {
+            anyhow::bail!("cancelled by user");
+        }
+    }
+
+    let result = installer::link_local_skill_cli(store, source_path, skill.map(str::to_string))?;
+    let out = CliLinkLocalResult {
+        success: true,
+        skill_id: result.skill_id,
+        name: result.name.clone(),
+        central_path: result.central_path.to_string_lossy().to_string(),
+        source_path: result.source_path.to_string_lossy().to_string(),
+        backup_path: result
+            .backup_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().to_string()),
+        created: result.created,
+        linked: result.linked,
+    };
+
+    if json {
+        print_json(&out)?;
+    } else {
+        let action = if out.created {
+            "Registered"
+        } else if out.linked {
+            "Linked"
+        } else {
+            "Already linked"
+        };
+        println!(
+            "{} skill '{}' to live source {}.",
+            action, out.name, out.source_path
+        );
+        println!("  Central: {}", out.central_path);
+        if let Some(backup) = &out.backup_path {
+            println!("  Previous central copy preserved at: {}", backup);
+        }
+        println!("  Edits in the source directory are visible in every synced agent immediately.");
+        if out.created {
+            println!("  Next: skilldo sync --skill {} --tool <tool>", out.name);
+        }
+    }
+    Ok(())
+}
+
 fn cmd_track_local(
     store: &SkillStore,
     skill_name: &str,
@@ -2243,7 +2739,10 @@ fn cmd_track_local(
         let entry = entry?;
         let name = entry.file_name();
         if !allowed_entries.iter().any(|allowed| name == *allowed) {
-            anyhow::bail!("local source contains non-Skill project content at {:?}; track a Skill-only directory", name);
+            anyhow::bail!(
+                "local source contains non-Skill project content at {:?}; track a Skill-only directory",
+                name
+            );
         }
     }
     // A directory can look like a Skill at its top level while hiding links
@@ -2254,7 +2753,10 @@ fn cmd_track_local(
         if entry.file_type().is_symlink() {
             anyhow::bail!(
                 "local source contains a symbolic link at {:?}; track a Skill-only directory without symlinks",
-                entry.path().strip_prefix(&source_path).unwrap_or(entry.path())
+                entry
+                    .path()
+                    .strip_prefix(&source_path)
+                    .unwrap_or(entry.path())
             );
         }
     }
@@ -2431,128 +2933,292 @@ fn cmd_unsync(
     Ok(())
 }
 
+fn cmd_self_update_check(json: bool) -> Result<ExitCode> {
+    use crate::core::cli_update_manifest::ReleaseState;
+
+    let release = crate::core::cli_release_check::check_stable_release()?;
+    let available = release.state == ReleaseState::Available;
+    if json {
+        print_json(&serde_json::json!({
+            "ok": true,
+            "available": available,
+            "currentVersion": env!("CARGO_PKG_VERSION"),
+            "verifiedVersion": release.version,
+            "target": release.asset.target,
+        }))?;
+    } else if available {
+        println!(
+            "A signed SkillDo CLI update is available: {}",
+            release.version
+        );
+    } else {
+        println!("SkillDo CLI is current ({})", release.version);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_self_update_apply(json: bool) -> Result<ExitCode> {
+    #[cfg(windows)]
+    {
+        use crate::core::cli_self_update::{start_windows_update, WindowsUpdate};
+
+        let outcome = start_windows_update(&std::env::current_exe()?)?;
+        match outcome {
+            WindowsUpdate::Current => {
+                if json {
+                    print_json(&serde_json::json!({ "ok": true, "state": "current" }))?;
+                } else {
+                    println!("SkillDo CLI is current");
+                }
+            }
+            WindowsUpdate::Submitted {
+                version,
+                transaction,
+            } => {
+                if json {
+                    print_json(&serde_json::json!({
+                        "ok": true,
+                        "state": "submitted",
+                        "targetVersion": version,
+                        "transaction": transaction,
+                    }))?;
+                } else {
+                    println!("Update to {version} submitted; replacement starts only after this CLI exits.");
+                    println!("After it exits, run: skilldo self-update --resume {transaction}");
+                }
+            }
+        }
+        Ok(ExitCode::SUCCESS)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = json;
+        anyhow::bail!(
+            "This install does not support in-place CLI self-update; use its package installer"
+        )
+    }
+}
+
+fn cmd_self_update_resume(transaction: &str, json: bool) -> Result<ExitCode> {
+    #[cfg(windows)]
+    {
+        use crate::core::cli_self_update_recovery::{resume_windows, WindowsResume};
+        match resume_windows(&std::env::current_exe()?, transaction)? {
+            WindowsResume::Completed { version } => {
+                if json {
+                    print_json(&serde_json::json!({
+                        "ok": true, "state": "completed", "version": version,
+                    }))?;
+                } else {
+                    println!("SkillDo CLI {version} verified; update completed");
+                }
+            }
+            WindowsResume::NoPending => {
+                if json {
+                    print_json(&serde_json::json!({ "ok": true, "state": "noPending" }))?;
+                } else {
+                    println!("There is no pending SkillDo CLI update");
+                }
+            }
+        }
+        Ok(ExitCode::SUCCESS)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (transaction, json);
+        anyhow::bail!(
+            "This install does not support in-place CLI self-update; use its package installer"
+        )
+    }
+}
+
+fn cmd_self_update_cancel(transaction: &str, json: bool) -> Result<ExitCode> {
+    #[cfg(windows)]
+    {
+        use crate::core::cli_self_update_recovery::{cancel_windows, WindowsCancel};
+        match cancel_windows(&std::env::current_exe()?, transaction)? {
+            WindowsCancel::Cancelled { version } => {
+                if json {
+                    print_json(
+                        &serde_json::json!({ "ok": true, "state": "cancelled", "version": version }),
+                    )?;
+                } else {
+                    println!("Unapplied update cancelled. SkillDo CLI {version} is unchanged.");
+                }
+            }
+            WindowsCancel::NoPending => {
+                if json {
+                    print_json(&serde_json::json!({ "ok": true, "state": "noPending" }))?;
+                } else {
+                    println!("There is no pending SkillDo CLI update");
+                }
+            }
+        }
+        Ok(ExitCode::SUCCESS)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (transaction, json);
+        anyhow::bail!(
+            "This install does not support in-place CLI self-update; use its package installer"
+        )
+    }
+}
+
+fn cmd_self_update_status(json: bool) -> Result<ExitCode> {
+    #[cfg(windows)]
+    {
+        let nonce = crate::core::cli_self_update_recovery::pending_windows_nonce(
+            &std::env::current_exe()?,
+        )?;
+        if json {
+            print_json(&serde_json::json!({
+                "ok": true,
+                "state": if nonce.is_some() { "pending" } else { "noPending" },
+                "transaction": nonce,
+            }))?;
+        } else if let Some(nonce) = nonce {
+            println!("Pending SkillDo CLI update: {nonce}");
+        } else {
+            println!("There is no pending SkillDo CLI update");
+        }
+        Ok(ExitCode::SUCCESS)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = json;
+        anyhow::bail!(
+            "This install does not support in-place CLI self-update; use its package installer"
+        )
+    }
+}
+
+fn cmd_self_update_claim(json: bool) -> Result<ExitCode> {
+    #[cfg(windows)]
+    {
+        crate::core::companion_cli::claim_standalone()?;
+        if json {
+            print_json(
+                &serde_json::json!({ "ok": true, "state": "claimed", "owner": "standalone" }),
+            )?;
+        } else {
+            println!(
+                "Official SkillDo CLI verified and registered as standalone; binary unchanged."
+            );
+        }
+        Ok(ExitCode::SUCCESS)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = json;
+        anyhow::bail!(
+            "This install does not support in-place CLI self-update; use its package installer"
+        )
+    }
+}
+
 fn cmd_update(
     store: &SkillStore,
     skill_name: Option<&str>,
     all: bool,
     yes: bool,
     json: bool,
-) -> Result<()> {
-    if all {
-        // Update all skills.
-        let skills = store.list_skills()?;
-        let git_skills: Vec<_> = skills.iter().filter(|s| s.source_type == "git").collect();
-        if git_skills.is_empty() {
-            if json {
-                println!("[]");
-            } else {
-                println!("No updatable skills found.");
-            }
-            return Ok(());
-        }
-        if !yes {
-            eprintln!(
-                "About to update {} git skill(s). This will pull from remote sources.",
-                git_skills.len()
-            );
-            eprint!("Continue? [y/N] ");
-            let mut input = String::new();
-            std::io::stdin().read_line(&mut input)?;
-            if !input.trim().eq_ignore_ascii_case("y") {
-                anyhow::bail!("cancelled by user");
-            }
-        }
-        let mut results = Vec::new();
-        for skill in &git_skills {
-            let previous_revision = skill.source_revision.clone();
-            match installer::update_managed_skill_from_source_cli(store, &skill.id) {
-                Ok(result) => {
-                    results.push(CliUpdateResult {
-                        success: true,
-                        skill_id: result.skill_id,
-                        name: result.name,
-                        previous_revision,
-                        new_revision: result.source_revision,
-                        updated_targets: result.updated_targets,
-                    });
-                }
-                Err(err) => {
-                    if json {
-                        results.push(CliUpdateResult {
-                            success: false,
-                            skill_id: skill.id.clone(),
-                            name: skill.name.clone(),
-                            previous_revision: None,
-                            new_revision: None,
-                            updated_targets: vec![],
-                        });
-                    } else {
-                        eprintln!("warning: failed to update {}: {:#}", skill.name, err);
-                    }
-                }
-            }
-        }
-        if json {
-            print_json(&results)?;
-        } else {
-            let ok = results.iter().filter(|r| r.success).count();
-            println!("\n{}/{} skill(s) updated.", ok, results.len());
-        }
+) -> Result<ExitCode> {
+    let skills = if all {
+        store
+            .list_skills()?
+            .into_iter()
+            .filter(|s| s.source_type == "git")
+            .collect()
     } else {
-        let skill_name = skill_name
-            .ok_or_else(|| anyhow::anyhow!("--skill is required unless --all is provided"))?;
-        let skill_id = resolve_skill_id(store, skill_name)?;
-        let record = store
-            .get_skill_by_id(&skill_id)?
-            .ok_or_else(|| anyhow::anyhow!("skill not found"))?;
-        if record.source_type != "git" && record.source_type != "local" {
+        let name = skill_name.context("--skill is required unless --all is provided")?;
+        let skill = store
+            .get_skill_by_id(&resolve_skill_id(store, name)?)?
+            .context("skill not found")?;
+        if skill.source_type == "package" {
             anyhow::bail!(
-                "skill '{}' has unsupported source type '{}' for update",
-                record.name,
-                record.source_type
+                "PACKAGE_MANUAL|Review and reinstall this generator manually; saved commands are never run"
             );
         }
-        if !yes {
-            if record.source_type == "local" {
-                eprintln!(
-                    "About to copy skill '{}' from local source {}.",
-                    record.name,
-                    record.source_ref.as_deref().unwrap_or("unknown")
-                );
-            } else {
-                eprintln!(
-                    "About to update skill '{}' from {}.",
-                    record.name,
-                    record.source_ref.as_deref().unwrap_or("unknown")
-                );
-            }
-            eprint!("Continue? [y/N] ");
-            let mut input = String::new();
-            std::io::stdin().read_line(&mut input)?;
-            if !input.trim().eq_ignore_ascii_case("y") {
-                anyhow::bail!("cancelled by user");
-            }
-        }
-        let previous_revision = record.source_revision.clone();
-        let result = installer::update_managed_skill_from_source_cli(store, &skill_id)?;
-        let out = CliUpdateResult {
-            success: true,
-            skill_id: result.skill_id,
-            name: result.name,
-            previous_revision,
-            new_revision: result.source_revision,
-            updated_targets: result.updated_targets,
-        };
-        if json {
-            print_json(&out)?;
+        vec![skill]
+    };
+    if !skills.is_empty() && !yes {
+        if all {
+            eprintln!(
+                "About to check and update {} managed Git Skill(s).",
+                skills.len()
+            );
         } else {
-            println!("Updated skill '{}'.", out.name);
-            if !out.updated_targets.is_empty() {
-                println!("  Re-synced targets: {}", out.updated_targets.join(", "));
-            }
+            eprintln!(
+                "About to update '{}' from its recorded {} source.",
+                skills[0].name, skills[0].source_type
+            );
+        }
+        eprint!("Continue? [y/N] ");
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input)?;
+        if !input.trim().eq_ignore_ascii_case("y") {
+            anyhow::bail!("cancelled by user");
         }
     }
-    Ok(())
+    let mut results = Vec::new();
+    for skill in skills {
+        let mut row = CliUpdateResult {
+            success: false,
+            skill_id: skill.id,
+            name: skill.name,
+            previous_revision: skill.source_revision,
+            new_revision: None,
+            updated_targets: vec![],
+            message: None,
+        };
+        match installer::update_with_scope(store, &row.skill_id, all) {
+            Ok(result) => {
+                row.success = true;
+                row.new_revision = result.source_revision;
+                row.updated_targets = result.updated_targets;
+                if !result.changed {
+                    row.message = Some("ALREADY_CURRENT".into());
+                }
+            }
+            Err(err) if !all => return Err(err),
+            Err(err) => row.message = Some(err.to_string()),
+        }
+        if !json {
+            match row.message.as_deref() {
+                Some("ALREADY_CURRENT") => println!("Already current: {}", row.name),
+                Some(message) => eprintln!("Failed to update '{}': {message}", row.name),
+                None => println!("Updated skill '{}'.", row.name),
+            }
+            if !row.updated_targets.is_empty() {
+                println!("  Re-synced targets: {}", row.updated_targets.join(", "));
+            }
+        }
+        results.push(row);
+    }
+    let failed = results.iter().filter(|r| !r.success).count();
+    if json {
+        if all {
+            print_json(&results)?;
+        } else {
+            print_json(&results[0])?;
+        }
+    } else if all {
+        let updated = results
+            .iter()
+            .filter(|r| r.success && r.message.is_none())
+            .count();
+        println!(
+            "{} Git Skill(s): {updated} updated, {} unchanged, {failed} failed.",
+            results.len(),
+            results.len() - updated - failed
+        );
+    }
+    Ok(if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    })
 }
 
 fn cmd_delete(store: &SkillStore, skill_name: &str, yes: bool, json: bool) -> Result<()> {
@@ -2722,6 +3388,122 @@ fn print_json<T: Serialize>(value: &T) -> Result<()> {
 mod tests {
     use super::*;
     use crate::core::skill_store::SkillRecord;
+
+    #[test]
+    fn separates_self_update_check_from_skill_updates() {
+        let check = Cli::try_parse_from(["skilldo", "self-update", "--check", "--json"])
+            .expect("parse read-only self-update");
+        assert!(matches!(
+            check.command,
+            Commands::SelfUpdate {
+                check: true,
+                apply: false,
+                resume: None,
+                cancel: None,
+                status: false,
+                claim: false,
+            }
+        ));
+        assert!(check.json);
+        assert!(Cli::try_parse_from(["skilldo", "self-update"]).is_err());
+        assert!(Cli::try_parse_from(["skilldo", "self-update", "--all"]).is_err());
+        assert!(Cli::try_parse_from(["skilldo", "self-update", "--apply", "--check"]).is_err());
+        assert!(
+            Cli::try_parse_from(["skilldo", "self-update", "--resume", "fixed-test-token"]).is_ok()
+        );
+    }
+
+    #[test]
+    fn guarded_profile_commands_do_not_create_or_migrate_a_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("missing.db");
+        let run = |command: &[&str]| {
+            let cli = Cli::try_parse_from(
+                ["skilldo", "--db", path.to_str().unwrap(), "profile"]
+                    .into_iter()
+                    .chain(command.iter().copied()),
+            )
+            .unwrap();
+            execute(cli)
+        };
+        assert!(run(&["preview"]).is_err());
+        assert!(run(&["receipt"]).is_err());
+        assert!(run(&["resume"]).is_err());
+        assert!(run(&["resume", "--token", "stale"]).is_err());
+        assert!(run(&["apply", "--token", "stale"]).is_err());
+        assert!(!path.exists());
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        drop(conn);
+        let before = std::fs::read(&path).unwrap();
+        assert!(run(&["preview"]).is_err());
+        assert!(run(&["receipt"]).is_err());
+        assert!(run(&["resume"]).is_err());
+        assert!(run(&["resume", "--token", "stale"]).is_err());
+        assert!(run(&["apply", "--token", "stale"]).is_err());
+        assert!(std::fs::read(&path).unwrap() == before);
+    }
+
+    #[test]
+    fn restore_reports_failures_after_emitting_the_receipt() {
+        let mut report = RestoreReport::default();
+        assert_eq!(finish_restore(&report, true).unwrap(), ExitCode::SUCCESS);
+        report.installed.push("example".into());
+        assert_eq!(finish_restore(&report, false).unwrap(), ExitCode::SUCCESS);
+        report
+            .failed
+            .push(("manual".into(), "manual installation required".into()));
+        for json in [false, true] {
+            assert_eq!(finish_restore(&report, json).unwrap(), ExitCode::from(2));
+        }
+    }
+
+    #[test]
+    fn profile_change_exit_distinguishes_resolved_conflicts_and_failures() {
+        use crate::core::profile_sync::ProfileConflict;
+
+        let exit = |report: &ProfileSyncReport, json| finish_profile_change(report, json).unwrap();
+        let mut report = ProfileSyncReport::default();
+        assert_eq!(exit(&report, true), ExitCode::SUCCESS);
+        report.conflicts.push(ProfileConflict {
+            path: "skill".into(),
+            reason: "changed on both devices".into(),
+        });
+        assert_eq!(exit(&report, false), ExitCode::from(3));
+        report.failures.push(("skill".into(), "failed".into()));
+        assert_eq!(exit(&report, true), ExitCode::from(3));
+        report.conflicts_resolved = true;
+        assert_eq!(exit(&report, true), ExitCode::from(2));
+        report.failures.clear();
+        assert_eq!(exit(&report, false), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn device_exit_reports_write_failures_but_not_status_diagnostics() {
+        for (mode, state, failed, expected) in [
+            ("pull", "completed", false, 0),
+            ("publish", "completed", true, 2),
+            ("pull", "partial", false, 2),
+            ("publish", "conflict", true, 3),
+            ("pull", "conflict", false, 3),
+            ("status", "partial", false, 0),
+            ("status", "conflict", false, 0),
+        ] {
+            let mut report = DevicePipelineReport {
+                mode: mode.into(),
+                state: state.into(),
+                ..Default::default()
+            };
+            if failed {
+                report.failures.push(("skill".into(), "failed".into()));
+            }
+            assert_eq!(
+                device_exit_code(&report),
+                ExitCode::from(expected),
+                "{mode} {state}"
+            );
+        }
+    }
 
     #[test]
     fn source_owner_inference_matches_registered_repository_rules() {

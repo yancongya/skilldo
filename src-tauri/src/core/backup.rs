@@ -2,8 +2,8 @@
 //!
 //! A single portable blob (`FullBackup`) carries both the unified [`AppConfig`]
 //! and the list of managed skills with their install sources, so a machine can
-//! be reconstructed end-to-end: settings are re-applied, and every `git` /
-//! `package` skill is re-installed from its remote source. Skills of type
+//! be restored. Legacy generator packages require manual installation; saved
+//! commands are never executed during restore. Skills of type
 //! `local` cannot be synchronized (they live only on the originating machine)
 //! and are reported as skipped.
 
@@ -15,9 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::core::app_config::{load_app_config, save_app_config_impl, AppConfig};
-use crate::core::installer::{
-    install_git_skill_cli, install_package_skill_cli, sync_skill_target_cli,
-};
+use crate::core::installer::{install_git_skill_cli, sync_skill_target_cli};
 use crate::core::skill_store::SkillStore;
 
 /// One managed skill captured for backup, with enough info to re-install it.
@@ -174,7 +172,7 @@ pub fn parse_full_backup(raw: &str) -> Result<FullBackup> {
 
 /// Restore a previously exported backup:
 /// 1. re-apply the unified config (settings),
-/// 2. re-install every `git` / `package` skill from its remote source,
+/// 2. re-install Git Skills, reporting packages for manual installation,
 ///    skipping `local` skills (not portable) and skills that already exist.
 pub fn restore_full_backup(store: &SkillStore, raw: &str) -> Result<RestoreReport> {
     let mut backup = parse_full_backup(raw)?;
@@ -254,40 +252,11 @@ pub fn restore_full_backup(store: &SkillStore, raw: &str) -> Result<RestoreRepor
                     }
                 }
                 "package" => {
-                    if let Some(ref_json) = &entry.source_ref {
-                        match parse_package_ref(ref_json) {
-                            Ok((package, command)) => {
-                                match install_package_skill_cli(
-                                    store,
-                                    &package,
-                                    command.as_deref(),
-                                    Some(entry.name.clone()),
-                                ) {
-                                    Ok(result) => {
-                                        report.installed.push(entry.name.clone());
-                                        Some(result.skill_id)
-                                    }
-                                    Err(error) => {
-                                        report
-                                            .failed
-                                            .push((entry.name.clone(), format!("{error:#}")));
-                                        None
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                report
-                                    .failed
-                                    .push((entry.name.clone(), format!("解析包源失败: {error}")));
-                                None
-                            }
-                        }
-                    } else {
-                        report
-                            .failed
-                            .push((entry.name.clone(), "缺少 package 源".to_string()));
-                        None
-                    }
+                    report.failed.push((
+                        entry.name.clone(),
+                        "Manual installation required; backup restore does not run package commands".into(),
+                    ));
+                    None
                 }
                 _ => {
                     report
@@ -313,19 +282,6 @@ pub fn restore_full_backup(store: &SkillStore, raw: &str) -> Result<RestoreRepor
         }
     }
     Ok(report)
-}
-
-/// Parse the package source_ref JSON (`{"package":..,"command":..}`).
-fn parse_package_ref(raw: &str) -> Result<(String, Option<String>)> {
-    #[derive(Deserialize)]
-    struct PackageRef {
-        package: String,
-        #[serde(default)]
-        command: Option<String>,
-    }
-    let parsed: PackageRef =
-        serde_json::from_str(raw).map_err(|err| anyhow::anyhow!("package 源格式错误: {err}"))?;
-    Ok((parsed.package, parsed.command))
 }
 
 #[cfg(test)]
@@ -366,6 +322,26 @@ mod tests {
         let error = export_full_backup(&source).unwrap_err();
 
         assert!(error.to_string().contains("列出技能安装目标失败"));
+    }
+
+    #[test]
+    fn legacy_backup_does_not_install_generator_commands() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SkillStore::new(tmp.path().join("backup.db"));
+        store.ensure_schema().unwrap();
+        let raw = serde_json::json!({
+            "config":{"configVersion":CONFIG_VERSION},
+            "skills":[{
+                "id":"1", "name":"demo", "sourceType":"package",
+                "sourceRef":r#"{"package":"@example/gen","command":"not-authorized"}"#,
+                "targets":[]
+            }]
+        })
+        .to_string();
+        let report = restore_full_backup(&store, &raw).unwrap();
+        assert_eq!(report.failed.len(), 1);
+        assert!(report.failed[0].1.contains("Manual installation"));
+        assert!(store.list_skills().unwrap().is_empty());
     }
 
     #[test]

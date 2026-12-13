@@ -721,3 +721,67 @@ fn database_snapshot_roundtrips_every_table_and_secret() {
         .unwrap();
     assert_eq!(discovered, 1);
 }
+
+#[test]
+fn device_diagnostics_does_not_create_missing_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("missing");
+    assert!(SkillStore::open_device_diagnostics(parent.join("test.db"))
+        .unwrap()
+        .is_none());
+    assert!(!parent.exists());
+}
+
+#[test]
+fn device_diagnostics_snapshot_preserves_database_and_rejects_writes() {
+    let (dir, store) = make_store();
+    store.set_setting("language", "en").unwrap();
+    let path = store.db_path();
+    let before = std::fs::read(path).unwrap();
+    let diagnostics = SkillStore::open_device_diagnostics(path.to_owned())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        diagnostics.get_setting("language").unwrap().as_deref(),
+        Some("en")
+    );
+    assert!(diagnostics.set_setting("language", "zh").is_err());
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+    store.set_setting("language", "zh").unwrap();
+    assert_eq!(
+        diagnostics.get_setting("language").unwrap().as_deref(),
+        Some("en")
+    );
+}
+
+#[test]
+fn device_diagnostics_rejects_legacy_schema_without_migrating() {
+    let (dir, store) = make_store();
+    let path = store.db_path();
+    let conn = Connection::open(path).unwrap();
+    conn.pragma_update(None, "user_version", 5).unwrap();
+    drop(conn);
+    let before = std::fs::read(path).unwrap();
+    let error = SkillStore::open_device_diagnostics(path.to_owned()).unwrap_err();
+    assert!(error.to_string().contains("nothing was migrated"));
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn device_diagnostics_does_not_create_wal_sidecars() {
+    let (dir, store) = make_store();
+    let path = store.db_path();
+    let conn = Connection::open(path).unwrap();
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    drop(conn);
+    let before = std::fs::read(path).unwrap();
+    assert_eq!(&before[18..20], &[2, 2]);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    let error = SkillStore::open_device_diagnostics(path.to_owned()).unwrap_err();
+    assert!(error.to_string().contains("uses WAL"));
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}

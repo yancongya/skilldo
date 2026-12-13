@@ -109,6 +109,7 @@ export type ToolStatusDto = {
 }
 
 export type UpdateResultDto = {
+  changed: boolean
   skill_id: string
   name: string
   content_hash?: string | null
@@ -251,6 +252,48 @@ export type ProfileConflictDto = {
   reason: string
 }
 
+export type ProfileSyncOptionsDto = {
+  strategy: 'abort' | 'local' | 'remote'
+  applyDeletions: boolean
+}
+
+export type ProfilePreviewDto = ProfileSyncOptionsDto & {
+  token: string
+  installs: string[]
+  targetAdds: string[]
+  targetRemovals: string[]
+  targetRefreshes: string[]
+  deletions: string[]
+  pendingDeletions: string[]
+  configChanges: string[]
+  metadataChanges: string[]
+  blockers: string[]
+  willUpload: boolean
+}
+
+export type ProfileStepDto = {
+  kind: 'verify' | 'config' | 'install' | 'tags' | 'origin' | 'target' | 'remove' | 'delete' | 'upload' | 'baseline'
+  name: string
+  tool: string
+  status: 'pending' | 'unknown' | 'completed' | 'failed'
+}
+
+export type ProfileReceiptDto = ProfileSyncOptionsDto & {
+  runId: string
+  attempt: number
+  steps: ProfileStepDto[]
+}
+
+export type ProfileReceiptState = ProfileReceiptDto | null | 'loading' | 'unreadable'
+
+export type ProfileResumePlanDto = ProfileSyncOptionsDto & {
+  runId: string
+  reconciledUpload: boolean
+  steps: ProfileStepDto[]
+  blockers: string[]
+  token: string | null
+}
+
 export type ProfileSyncReportDto = {
   profileId: string
   deviceId: string
@@ -277,6 +320,17 @@ export type DevicePipelineReportDto = {
   state: 'ready' | 'running' | 'completed' | 'partial' | 'conflict' | string
   stages: { id: string; status: string; message: string }[]
   profile: ProfileSyncReportDto | null
+  diagnostics?: {
+    webdav: 'not_configured' | 'unavailable' | 'checked'
+    remoteVersionsUnverified: number
+    issues: {
+      code: 'source_missing' | 'source_unknown' | 'central_missing' | 'agent_link_broken' | 'agent_copy_missing' | 'path_unreadable'
+      skillId: string
+      skillName: string
+      targetId?: string
+      tool?: string
+    }[]
+  }
   localAhead: number
   remoteAhead: number
   dirtyRepositories: number
@@ -288,3 +342,50 @@ export type DevicePipelineReportDto = {
   backupRemotePath: string | null
   failures: [string, string][]
 }
+
+export type RegistryTargetDto = {
+  tool: string
+  scope: string
+  path: string
+  mode: string
+  actualMode: string | null
+  state: string
+}
+
+export type RegistryInstanceDto = {
+  name: string
+  path: string
+  state: string
+  registered: boolean
+  managedId: string | null
+  centralPath: string | null
+  sourcePath: string | null
+  sourceState: string | null
+  sourceType: 'local' | 'git' | 'package' | 'unknown'
+  evidence: string
+  repository: string | null
+  subpath: string | null
+  revision: string | null
+  dirty: boolean | null
+  package: string | null
+  groupKey: string | null
+  ownership: string
+  visibility: string
+  publishPermission: string
+  targets: RegistryTargetDto[]
+}
+
+export type RegistryListDto = {
+  instances: RegistryInstanceDto[]
+  truncated: boolean
+  skipped: number
+}
+
+export type RegistryRegistrationDto = {
+  added: boolean
+  instance: RegistryInstanceDto
+}
+
+export type DesktopCliStatusDto =
+  | { state: 'checking' | 'disabled' | 'notInstalled' | 'invalidBundle' | 'unverified' | 'blocked' }
+  | { state: 'installed' | 'current' | 'needsUpdate' | 'newer'; command: string; onPath: boolean }

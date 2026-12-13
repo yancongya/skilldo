@@ -3,7 +3,7 @@
 
 /**
  * postinstall script — downloads and verifies the native SkillDo binary.
- * Published assets: macOS (aarch64), Windows (x64 / arm64), Linux (x64).
+ * Published assets: macOS (x86_64 / aarch64), Windows (x64 / arm64), Linux (x64).
  * Linux arm64 has no prebuilt CLI yet and must be built from source.
  *
  * Environment variables:
@@ -20,10 +20,12 @@ const http = require("http");
 const crypto = require("crypto");
 
 const BIN_DIR = __dirname;
+const { releaseTarget, releaseUrls } = require('./release-target.js');
+const { version } = require('../package.json');
 const REPO = process.env.SKILLDO_REPO || "yancongya/skilldo";
-const BASE = process.env.SKILLDO_DOWNLOAD_BASE || `https://github.com/${REPO}/releases/latest/download`;
-const API_BASE = `https://api.github.com/repos/${REPO}`;
-const RELEASES_URL = `https://github.com/${REPO}/releases/latest`;
+const RELEASE = releaseUrls(REPO, version);
+const BASE = process.env.SKILLDO_DOWNLOAD_BASE || RELEASE.download;
+const RELEASES_URL = RELEASE.release;
 const HAS_CURL = (() => {
   try { execFileSync("curl", ["--version"], { stdio: "ignore" }); return true; } catch { return false; }
 })();
@@ -31,43 +33,6 @@ const HAS_CURL = (() => {
 if (process.env.SKILLDO_SKIP_DOWNLOAD === "1") {
   console.log("skilldo: SKILLDO_SKIP_DOWNLOAD=1, skipping binary download.");
   process.exit(0);
-}
-
-function getPlatform() {
-  const p = process.platform;
-  if (p === "darwin") return "macos";
-  if (p === "linux") return "linux";
-  if (p === "win32") return "windows";
-  throw new Error(`Unsupported platform: ${p}`);
-}
-
-// Keep in sync with npm/bin/skilldo.js: macOS always uses the aarch64 binary
-// (Intel Macs run it through Rosetta 2), Windows uses x64 / arm64.
-function getArch() {
-  if (process.platform === "darwin") return "aarch64";
-  const a = process.arch;
-  if (a === "arm64" || a === "aarch64") return "arm64";
-  if (a === "x64" || a === "x86_64") return "x64";
-  throw new Error(`Unsupported architecture: ${a}`);
-}
-
-function getAssetName(platform, arch) {
-  if (platform === "windows") return `skilldo-cli-windows-${arch}.zip`;
-  if (platform === "macos") return "skilldo-cli-macos-aarch64.tar.gz";
-  if (platform === "linux") {
-    // The release-cli-linux workflow job publishes this asset for x64.
-    if (arch === "x64") return "skilldo-cli-linux-x64.tar.gz";
-    throw new Error(
-      `No prebuilt Linux ${arch} CLI yet; build from source: git clone https://github.com/${REPO}.git && cd skilldo && npm install && ./scripts/build.sh cli`
-    );
-  }
-  throw new Error(`No prebuilt CLI asset for ${platform}`);
-}
-
-function getBinaryName(platform, arch) {
-  return platform === "windows"
-    ? `skilldo-windows-${arch}.exe`
-    : `skilldo-${platform}-${arch}`;
 }
 
 // curl handles proxies, redirects, retries and timeouts; fall back to Node's
@@ -134,9 +99,13 @@ let cachedAssets = null;
 async function apiAssetUrl(name) {
   if (process.env.SKILLDO_DOWNLOAD_BASE) return null;
   try {
-    if (!cachedAssets) cachedAssets = (await fetchJson(`${API_BASE}/releases/latest`)).assets;
+    if (!cachedAssets) {
+      const release = await fetchJson(RELEASE.api);
+      if (release.tag_name !== RELEASE.tag) return null;
+      cachedAssets = release.assets;
+    }
     const match = (cachedAssets || []).find((a) => a.name === name);
-    return match ? `${API_BASE}/releases/assets/${match.id}` : null;
+    return match ? RELEASE.assetApi + match.id : null;
   } catch {
     return null;
   }
@@ -170,17 +139,7 @@ function verifyChecksum(archivePath, checksumPath) {
 }
 
 async function main() {
-  const platform = getPlatform();
-  if (platform === "linux" && getArch() === "arm64") {
-    console.error("skilldo: no prebuilt Linux arm64 CLI is published in GitHub Releases yet.");
-    console.error(`skilldo: build from source: git clone https://github.com/${REPO}.git && cd skilldo && npm install && ./scripts/build.sh cli`);
-    process.exitCode = 1;
-    return;
-  }
-
-  const arch = getArch();
-  const asset = getAssetName(platform, arch);
-  const binaryName = getBinaryName(platform, arch);
+  const { platform, archive: asset, binary: binaryName } = releaseTarget(process.platform, process.arch);
   const binaryPath = path.join(BIN_DIR, binaryName);
 
   if (fs.existsSync(binaryPath)) {
@@ -201,8 +160,21 @@ async function main() {
     console.log("skilldo: SHA-256 verified.");
 
     if (platform === "windows") {
-      execFileSync("powershell", ["-NoProfile", "-Command", `Expand-Archive -Path '${archivePath}' -DestinationPath '${tmpDir}' -Force`], { stdio: "pipe" });
-      fs.copyFileSync(path.join(tmpDir, "skilldo.exe"), binaryPath);
+      const extracted = path.join(tmpDir, 'skilldo.exe');
+      const extractScript = [
+        "$ErrorActionPreference = 'Stop'",
+        "Add-Type -AssemblyName System.IO.Compression.FileSystem",
+        "$zip = [IO.Compression.ZipFile]::OpenRead($env:SKILLDO_ARCHIVE)",
+        "try {",
+        "  if ($zip.Entries.Count -ne 1 -or $zip.Entries[0].FullName -cne 'skilldo.exe') { throw 'Unexpected SkillDo ZIP entries' }",
+        "  [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.Entries[0], $env:SKILLDO_EXTRACT_FILE)",
+        "} finally { $zip.Dispose() }",
+      ].join("\n");
+      execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(extractScript, "utf16le").toString("base64")], {
+        stdio: "pipe",
+        env: { ...process.env, SKILLDO_ARCHIVE: archivePath, SKILLDO_EXTRACT_FILE: extracted },
+      });
+      fs.copyFileSync(extracted, binaryPath);
     } else {
       execFileSync("tar", ["-xzf", archivePath, "-C", tmpDir], { stdio: "pipe" });
       fs.copyFileSync(path.join(tmpDir, "skilldo"), binaryPath);

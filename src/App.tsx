@@ -12,6 +12,7 @@ import Header from './components/skills/Header'
 import LoadingOverlay from './components/skills/LoadingOverlay'
 import SkillsList from './components/skills/SkillsList'
 import TagsPage from './components/skills/TagsPage'
+import RegistryPage from './components/skills/RegistryPage'
 import AddSkillModal from './components/skills/modals/AddSkillModal'
 import DeleteModal from './components/skills/modals/DeleteModal'
 import EditSkillTagsModal from './components/skills/modals/EditSkillTagsModal'
@@ -49,6 +50,14 @@ import type {
   WebDavConfigDto,
   GithubOwnerEntry,
   DevicePipelineReportDto,
+  ProfilePreviewDto,
+  ProfileReceiptDto,
+  ProfileReceiptState,
+  ProfileResumePlanDto,
+  ProfileSyncOptionsDto,
+  ProfileSyncReportDto,
+  RegistryListDto,
+  RegistryRegistrationDto,
 } from './components/skills/types'
 
 type SkillScopeState = Record<
@@ -128,7 +137,10 @@ function App() {
   const [skillUpdateChecks, setSkillUpdateChecks] = useState<Record<string, UpdateCheckResultDto>>({})
   const [checkingSkillUpdates, setCheckingSkillUpdates] = useState(false)
   const [showSkillUpdatesPanel, setShowSkillUpdatesPanel] = useState(false)
-  const [activeView, setActiveView] = useState<'myskills' | 'explore' | 'detail' | 'settings' | 'tags'>('myskills')
+  const [activeView, setActiveView] = useState<'myskills' | 'explore' | 'detail' | 'settings' | 'tags' | 'registry'>('myskills')
+  const [registry, setRegistry] = useState<RegistryListDto | null>(null)
+  const [registryBusy, setRegistryBusy] = useState(false)
+  const registryRunning = useRef(false)
   const [detailSkill, setDetailSkill] = useState<ManagedSkill | null>(null)
   const [tags, setTags] = useState<TagWithCountDto[]>([])
   const [selectedTagIds, setSelectedTagIds] = useState<number[]>([])
@@ -185,6 +197,8 @@ function App() {
         }
         return t('errors.skillExistsInHub')
       }
+      const updateReason = raw.match(/^(UPDATE_[A-Z_]+|PACKAGE_MANUAL)\|/)?.[1]
+      if (updateReason) return t(`updateBlocked.${updateReason}`, { defaultValue: t('updateBlocked.unknown') })
       if (raw.startsWith('TARGET_EXISTS|')) {
         return t('errors.targetExists')
       }
@@ -823,7 +837,7 @@ function App() {
   const pendingSkillUpdateCount = useMemo(
     () =>
       Object.values(skillUpdateChecks).filter(
-        (item) => item.has_update || item.has_local_changes,
+        (item) => item.checkable && item.has_update && !item.has_local_changes,
       ).length,
     [skillUpdateChecks],
   )
@@ -839,6 +853,10 @@ function App() {
     officialGitRepos: [],
   })
   const [webdav, setWebdav] = useState<WebDavConfigDto | null>(null)
+  const webdavRequest = useRef(0)
+  const applyingProfile = useRef(false)
+  const profileReceiptRequest = useRef(0)
+  const [profileReceipt, setProfileReceipt] = useState<ProfileReceiptState>(null)
   const [webdavPasswordConfigured, setWebdavPasswordConfigured] = useState(false)
 
   useEffect(() => {
@@ -851,6 +869,7 @@ function App() {
   const handleSaveWebdav = useCallback(
     async (next: WebDavConfigDto) => {
       if (!isTauri) return
+      ++webdavRequest.current
       await invokeTauri('set_webdav_config', { webdav: next })
       setWebdav({ ...next, password: '' })
       setWebdavPasswordConfigured(next.user.trim().length > 0)
@@ -868,35 +887,62 @@ function App() {
     return await invokeTauri<GithubOwnerEntry[]>('list_github_owners')
   }, [isTauri, invokeTauri])
 
-  const handleDevicePull = useCallback(async () => {
-    const report = await invokeTauri<DevicePipelineReportDto>('pull_device_state', {
-      applyDeletions: false,
-    })
-    await loadManagedSkills()
-    return report
-  }, [invokeTauri, loadManagedSkills])
-
   const handleDeviceStatus = useCallback(async () => {
     return await invokeTauri<DevicePipelineReportDto>('get_device_sync_status')
   }, [invokeTauri])
 
-  const handleUpdateSkillsForSync = useCallback(async () => {
-    const results = await invokeTauri<UpdateCheckResultDto[]>('check_all_managed_skill_updates_cmd')
-    const pending = results.filter((item) => item.has_update && !item.has_local_changes)
-    for (const item of pending) {
-      await invokeTauri<UpdateResultDto>('update_managed_skill', { skillId: item.skill_id })
-    }
-    if (pending.length > 0) await loadManagedSkills()
-    return pending.length
-  }, [invokeTauri, loadManagedSkills])
+  const handlePreviewProfile = useCallback(
+    (options: ProfileSyncOptionsDto) => invokeTauri<ProfilePreviewDto>('preview_profile', options),
+    [invokeTauri],
+  )
 
-  const handleDevicePublish = useCallback(async () => {
-    const report = await invokeTauri<DevicePipelineReportDto>('publish_device_state', {
-      confirmPush: true,
-    })
-    await loadManagedSkills()
-    return report
-  }, [invokeTauri, loadManagedSkills])
+  const handleReadProfileReceipt = useCallback(async () => {
+    if (!isTauri || applyingProfile.current) return
+    const request = ++profileReceiptRequest.current
+    setProfileReceipt('loading')
+    try {
+      const receipt = await invokeTauri<ProfileReceiptDto | null>('latest_profile_receipt')
+      if (request === profileReceiptRequest.current) setProfileReceipt(receipt)
+    } catch {
+      if (request === profileReceiptRequest.current) setProfileReceipt('unreadable')
+    }
+  }, [invokeTauri, isTauri])
+
+  const handlePreviewProfileResume = useCallback(
+    () => invokeTauri<ProfileResumePlanDto>('preview_profile_resume'),
+    [invokeTauri],
+  )
+
+  const handleApplyProfile = useCallback(async (plan: ProfilePreviewDto | ProfileResumePlanDto) => {
+    if (applyingProfile.current || plan.blockers.length || !plan.token) throw new Error(t('deviceWorking'))
+    applyingProfile.current = true
+    ++profileReceiptRequest.current
+    setProfileReceipt('loading')
+    try {
+      const report = 'reconciledUpload' in plan
+        ? await invokeTauri<ProfileSyncReportDto>('resume_profile', { token: plan.token })
+        : await invokeTauri<ProfileSyncReportDto>('apply_profile_preview', {
+          strategy: plan.strategy, applyDeletions: plan.applyDeletions, token: plan.token,
+        })
+      if (!report.failures.length && (!report.conflicts.length || report.conflictsResolved)) {
+        await Promise.all([loadManagedSkills(), loadTags()])
+        const cfg = await invokeTauri<AppConfigDto>('get_app_config').catch(() => null)
+        if (cfg) {
+          setGitCacheCleanupDays(cfg.gitCacheCleanupDays)
+          setGitCacheTtlSecs(cfg.gitCacheTtlSecs)
+          setOriginRules(cfg.originRules)
+          setExploreSources(cfg.exploreSources)
+          if ('configChanges' in plan && plan.configChanges.includes('language') && (cfg.language === 'en' || cfg.language === 'zh')) {
+            void i18n.changeLanguage(cfg.language)
+          }
+        }
+      }
+      return report
+    } finally {
+      applyingProfile.current = false
+      await handleReadProfileReceipt()
+    }
+  }, [handleReadProfileReceipt, i18n, invokeTauri, loadManagedSkills, loadTags, t])
 
   const handlePickStoragePath = useCallback(async () => {
     try {
@@ -1022,16 +1068,40 @@ function App() {
 
   const handleOpenSettings = useCallback(async () => {
     setActiveView('settings')
+    void handleReadProfileReceipt()
     // Load WebDAV config so the Settings form shows current values.
     if (isTauri) {
+      const request = ++webdavRequest.current
+      setWebdav(null)
       const cfg = await invokeTauri<AppConfigDto>('get_app_config').catch(() => null)
-      if (cfg) setWebdav(cfg.webdav ?? null)
+      if (request === webdavRequest.current && cfg) setWebdav(cfg.webdav ?? null)
     }
-  }, [invokeTauri, isTauri, setWebdav])
+  }, [handleReadProfileReceipt, invokeTauri, isTauri, setWebdav])
+
+  const runRegistry = useCallback(async (request: 'list' | { register: string }) => {
+    if (registryRunning.current) return
+    registryRunning.current = true
+    setRegistryBusy(true)
+    try {
+      const registration = request === 'list'
+        ? undefined
+        : await invokeTauri<RegistryRegistrationDto>('registry_register', { path: request.register })
+      const inventory = await invokeTauri<RegistryListDto>('registry_list').catch(() => null)
+      setRegistry(inventory)
+      return registration
+    } finally {
+      registryRunning.current = false
+      setRegistryBusy(false)
+    }
+  }, [invokeTauri])
 
   const handleRefresh = useCallback(async () => {
+    if (activeView === 'registry') {
+      await runRegistry('list')
+      return
+    }
     await Promise.all([loadManagedSkills(), loadPlan(), loadTags()])
-  }, [loadManagedSkills, loadPlan, loadTags])
+  }, [activeView, runRegistry, loadManagedSkills, loadPlan, loadTags])
 
   const loadExploreSources = useCallback(async () => {
     try {
@@ -1064,8 +1134,11 @@ function App() {
   )
 
   const handleViewChange = useCallback(
-    (view: 'myskills' | 'explore' | 'tags') => {
+    (view: 'myskills' | 'explore' | 'tags' | 'registry') => {
       setActiveView(view)
+      if (view === 'registry') {
+        void runRegistry('list')
+      }
       if (view === 'explore') {
         void loadExploreSources()
         void loadExploreSkills('')
@@ -1074,7 +1147,7 @@ function App() {
         setDetailSkill(null)
       }
     },
-    [loadExploreSkills, loadExploreSources],
+    [loadExploreSkills, loadExploreSources, runRegistry],
   )
 
   const handleOpenDetail = useCallback((skill: ManagedSkill) => {
@@ -2893,8 +2966,8 @@ function App() {
       setError(null)
       try {
         setActionMessage(t('actions.updating', { name: skill.name }))
-        await invokeTauri<UpdateResultDto>('update_managed_skill', { skillId: skill.id })
-        const updatedText = t('status.updated', { name: skill.name })
+        const result = await invokeTauri<UpdateResultDto>('update_managed_skill', { skillId: skill.id })
+        const updatedText = t(result.changed ? 'status.updated' : 'status.alreadyCurrent', { name: skill.name })
         setActionMessage(updatedText)
         setSuccessToastMessage(updatedText)
         setActionMessage(null)
@@ -2919,13 +2992,6 @@ function App() {
   )
 
   const handleCheckSkillUpdates = useCallback(async () => {
-    const existingCount = Object.values(skillUpdateChecks).filter(
-      (item) => item.has_update || item.has_local_changes,
-    ).length
-    if (existingCount > 0) {
-      setShowSkillUpdatesPanel(true)
-      return
-    }
     setCheckingSkillUpdates(true)
     setLoading(true)
     setLoadingStartAt(Date.now())
@@ -2938,7 +3004,7 @@ function App() {
         return acc
       }, {})
       setSkillUpdateChecks(next)
-      const count = results.filter((item) => item.has_update || item.has_local_changes).length
+      const count = results.filter((item) => item.checkable && item.has_update && !item.has_local_changes).length
       setShowSkillUpdatesPanel(true)
       const statusText = t('status.skillUpdatesChecked', { count })
       setActionMessage(statusText)
@@ -2952,7 +3018,7 @@ function App() {
       setLoading(false)
       setLoadingStartAt(null)
     }
-  }, [invokeTauri, skillUpdateChecks, t])
+  }, [invokeTauri, t])
 
   const handlePublishSkill = useCallback(
     async (skill: ManagedSkill) => {
@@ -3037,31 +3103,42 @@ function App() {
   )
 
   const handleUpdateAllSkillUpdates = useCallback(
-    async (skills: ManagedSkill[]) => {
+    async (requested: ManagedSkill[]) => {
+      const skills = requested.filter((skill) => {
+        const check = skillUpdateChecks[skill.id]
+        return skill.source_type === 'git' && check?.checkable && check.has_update && !check.has_local_changes
+      })
       if (skills.length === 0) return
       setLoading(true)
       setLoadingStartAt(Date.now())
       setError(null)
       try {
-        for (let index = 0; index < skills.length; index++) {
-          const skill = skills[index]
-          setActionMessage(
-            t('actions.updateSkillStep', {
-              index: index + 1,
-              total: skills.length,
-              name: skill.name,
-            }),
-          )
-          await invokeTauri<UpdateResultDto>('update_managed_skill', { skillId: skill.id })
-          setSkillUpdateChecks((prev) => {
-            const next = { ...prev }
-            delete next[skill.id]
-            return next
-          })
+        let changed = 0
+        const failures: string[] = []
+        for (const [index, skill] of skills.entries()) {
+          setActionMessage(t('actions.updateSkillStep', { index: index + 1, total: skills.length, name: skill.name }))
+          try {
+            const result = await invokeTauri<UpdateResultDto>('update_managed_skill', { skillId: skill.id, gitOnly: true })
+            if (result.changed) changed++
+            setSkillUpdateChecks((prev) => {
+              const next = { ...prev }
+              delete next[skill.id]
+              return next
+            })
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err)
+            failures.push(skill.name)
+            setSkillUpdateChecks((prev) => ({
+              ...prev,
+              [skill.id]: { ...prev[skill.id], checkable: false, has_update: false, latest_revision: null, message },
+            }))
+          }
         }
-        const statusText = t('status.allSkillUpdatesApplied', { count: skills.length })
-        setActionMessage(statusText)
-        setSuccessToastMessage(statusText)
+        if (failures.length) {
+          setError(t('status.partialSkillUpdates', { count: changed, names: failures.join(', ') }))
+        } else {
+          setSuccessToastMessage(t('status.allSkillUpdatesApplied', { count: changed }))
+        }
         setActionMessage(null)
         const updatedSkills = await loadManagedSkills()
         setDetailSkill((current) =>
@@ -3075,7 +3152,7 @@ function App() {
         setLoadingStartAt(null)
       }
     },
-    [invokeTauri, loadManagedSkills, t],
+    [invokeTauri, loadManagedSkills, skillUpdateChecks, t],
   )
 
   const handleSharedCancel = useCallback(() => {
@@ -3197,6 +3274,14 @@ function App() {
               t={t}
             />
           </div>
+        ) : activeView === 'registry' ? (
+          <RegistryPage
+            inventory={registry}
+            loading={registryBusy}
+            onRegister={(path) => runRegistry({ register: path })}
+            invokeTauri={invokeTauri}
+            t={t}
+          />
         ) : activeView === 'tags' ? (
           <TagsPage
             tags={tags}
@@ -3244,10 +3329,12 @@ function App() {
             onSaveWebdav={handleSaveWebdav}
             onBackupWebdav={handleBackupWebdav}
             onListGithubOwners={handleListGithubOwners}
-            onDevicePull={handleDevicePull}
-            onDevicePublish={handleDevicePublish}
+            onPreviewProfile={handlePreviewProfile}
+            profileReceipt={profileReceipt}
+            onReadProfileReceipt={handleReadProfileReceipt}
+            onPreviewProfileResume={handlePreviewProfileResume}
+            onApplyProfile={handleApplyProfile}
             onDeviceStatus={handleDeviceStatus}
-            onUpdateSkills={handleUpdateSkillsForSync}
             t={t}
           />
         ) : (

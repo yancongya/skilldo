@@ -3,10 +3,29 @@ pub mod backup;
 pub mod cache_cleanup;
 pub mod cancel_token;
 pub mod central_repo;
+#[cfg(windows)]
+mod cli_binary_switch;
+pub mod cli_release_check;
+#[cfg(windows)]
+pub(crate) mod cli_self_update;
+#[cfg(windows)]
+pub(crate) mod cli_self_update_recovery;
+mod cli_update_archive;
+#[cfg(windows)]
+mod cli_update_handoff;
+#[cfg(windows)]
+mod cli_update_journal;
+pub mod cli_update_manifest;
+#[cfg(windows)]
+mod cli_update_ticket;
+pub mod companion_cli;
 pub mod config;
 pub mod content_hash;
 pub mod credential_migration;
 pub mod credentials;
+pub(crate) mod desktop_cli_setup;
+#[cfg(windows)]
+mod desktop_cli_windows;
 pub mod device_sync;
 pub mod explore_sources;
 pub mod featured_skills;
@@ -19,6 +38,7 @@ pub mod installer;
 pub mod onboarding;
 pub mod profile_sync;
 pub mod project_skills;
+pub mod registry;
 pub mod skill_files;
 pub mod skill_store;
 pub mod skills_search;

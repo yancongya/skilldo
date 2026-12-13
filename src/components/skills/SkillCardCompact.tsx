@@ -87,7 +87,7 @@ const SkillCardCompact = ({
             {updateCheck?.has_update || updateCheck?.has_local_changes ? (
               <span className="compact-update-chip">
                 {updateCheck.has_local_changes && !updateCheck.has_update
-                  ? t('pushAvailableShort')
+                  ? t('localChangesShort')
                   : t('updateAvailableShort')}
               </span>
             ) : null}
@@ -153,9 +153,13 @@ const SkillCardCompact = ({
           className="card-btn primary-action"
           type="button"
           onClick={() => onUpdate(skill)}
-          disabled={loading}
+          disabled={loading || skill.source_type === 'package' || updateCheck?.checkable === false}
           aria-label={t('update')}
-          title={updateCheck?.has_update ? t('detail.updateFromSource') : t('update')}
+          title={skill.source_type === 'package'
+            ? t('updateStrategy.package_manual')
+            : updateCheck?.checkable === false
+              ? t('updateBlocked.unknown')
+              : t('detail.updateFromSource')}
         >
           <RefreshCw size={13} />
         </button>

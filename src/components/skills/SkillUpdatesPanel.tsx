@@ -29,9 +29,12 @@ const SkillUpdatesPanel = ({
 }: SkillUpdatesPanelProps) => {
   const pendingSkills = skills.filter((skill) => {
     const check = updateChecks[skill.id]
-    return check?.has_update || check?.has_local_changes
+    return check?.has_update || check?.has_local_changes || check?.checkable === false
   })
-  const updateSkills = pendingSkills.filter((skill) => updateChecks[skill.id]?.has_update)
+  const updateSkills = pendingSkills.filter((skill) => {
+    const check = updateChecks[skill.id]
+    return skill.source_type === 'git' && check.checkable && check.has_update && !check.has_local_changes
+  })
   if (!open) return null
 
   return (
@@ -46,7 +49,7 @@ const SkillUpdatesPanel = ({
           <div>
             <div className="modal-title">{t('skillUpdatesTitle')}</div>
             <div className="modal-subtitle">
-              {t('skillUpdatesSubtitle', { count: pendingSkills.length })}
+              {t('skillUpdatesSubtitle', { count: updateSkills.length })}
             </div>
           </div>
           <button
@@ -66,9 +69,11 @@ const SkillUpdatesPanel = ({
             <div className="skill-updates-list">
               {pendingSkills.map((skill) => {
                 const check = updateChecks[skill.id]
-                const canPublish = skill.publish_strategy === 'git_push'
-                const canPull = check?.has_update
-                const canPush = canPublish && check?.has_local_changes
+                const canPull = check.checkable && check.has_update && !check.has_local_changes &&
+                  (skill.source_type === 'git' || skill.source_type === 'local')
+                const canPush = check.checkable && check.has_local_changes &&
+                  skill.source_type === 'git' && skill.publish_strategy === 'git_push'
+                const reason = check.message?.match(/^(UPDATE_[A-Z_]+|PACKAGE_MANUAL)\|/)?.[1] ?? 'unknown'
                 return (
                   <div className="skill-update-row" key={skill.id}>
                     <div className="skill-update-main">
@@ -78,8 +83,10 @@ const SkillUpdatesPanel = ({
                       </div>
                       <div className="skill-update-meta">
                         {canPull
-                          ? t(`updateStrategy.${skill.update_strategy ?? 'unknown'}`)
-                          : t('updateStrategy.git_push')}
+                          ? t(skill.source_type === 'git' ? 'updateStrategy.git_pull' : 'updateStrategy.local_copy')
+                          : canPush
+                            ? t('updateStrategy.git_push')
+                            : t(`updateBlocked.${reason}`, { defaultValue: t('updateBlocked.unknown') })}
                         {check.latest_revision ? (
                           <span className="skill-update-revision">
                             {check.latest_revision.slice(0, 7)}

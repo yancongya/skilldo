@@ -33,3 +33,28 @@ fn hash_changes_with_content_and_ignores_git_dir() {
     let h3 = hash_dir(root).unwrap();
     assert_ne!(h2, h3);
 }
+
+#[test]
+fn profile_digest_is_portable_without_equating_different_binary_bytes() {
+    use std::fs;
+    let left = tempfile::tempdir().unwrap();
+    let right = tempfile::tempdir().unwrap();
+    for dir in [&left, &right] {
+        fs::create_dir(dir.path().join("nested")).unwrap();
+    }
+    fs::write(left.path().join("SKILL.md"), b"a\r\nb\r\n").unwrap();
+    fs::write(left.path().join("nested/raw"), b"\0\r\n").unwrap();
+    fs::write(right.path().join("nested/raw"), b"\0\r\n").unwrap();
+    fs::write(right.path().join("SKILL.md"), b"a\nb\n").unwrap();
+    let expected = super::profile_content_digest(left.path()).unwrap();
+    assert!(super::valid_profile_digest(&expected));
+    assert_eq!(
+        super::profile_content_digest(right.path()).unwrap(),
+        expected
+    );
+    fs::write(right.path().join("nested/raw"), b"\0\n").unwrap();
+    assert_ne!(
+        super::profile_content_digest(right.path()).unwrap(),
+        expected
+    );
+}

@@ -3,6 +3,14 @@ set -euo pipefail
 
 REPO="${SKILLDO_REPO:-yancongya/skilldo}"
 INSTALL_DIR="${SKILLDO_INSTALL_DIR:-$HOME/.local/bin}"
+refuse_existing_cli() {
+  if [[ -L "$INSTALL_DIR" || -e "$INSTALL_DIR/skilldo" || -L "$INSTALL_DIR/skilldo" ||
+        -e "$INSTALL_DIR/.skilldo-cli.json" || -L "$INSTALL_DIR/.skilldo-cli.json" ]]; then
+    echo "An existing SkillDo installation or redirected directory was found; use its original update channel." >&2
+    return 1
+  fi
+}
+refuse_existing_cli
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) ASSET="skilldo-cli-macos-aarch64.tar.gz" ;;
   Darwin-x86_64) ASSET="skilldo-cli-macos-x86_64.tar.gz" ;;
@@ -42,7 +50,10 @@ api_asset_id() {
 
 download_asset() {
   local name="$1" out="$2" url id
-  id="$(api_asset_id "$name" 2>/dev/null || true)"
+  id=""
+  if [[ -z "${SKILLDO_DOWNLOAD_BASE:-}" ]]; then
+    id="$(api_asset_id "$name" 2>/dev/null || true)"
+  fi
   for url in "${BASE}/${name}" "${API_BASE}/releases/assets/${id}"; do
     [[ -n "$url" && "$url" != "${API_BASE}/releases/assets/" ]] || continue
     if curl "${CURL_OPTS[@]}" -H "User-Agent: skilldo-installer" -H "Accept: application/octet-stream" "$url" --output "$out" && [[ -s "$out" ]]; then
@@ -78,9 +89,24 @@ download_asset "$ASSET.sha256" "$TMP_DIR/$ASSET.sha256"
 EXPECTED="$(awk '{print $1}' "$TMP_DIR/$ASSET.sha256" | tr '[:upper:]' '[:lower:]')"
 ACTUAL="$(compute_sha256 "$TMP_DIR/$ASSET" | tr '[:upper:]' '[:lower:]')"
 [ "$EXPECTED" = "$ACTUAL" ] || { echo "SHA-256 verification failed. Expected $EXPECTED, got $ACTUAL." >&2; exit 1; }
-tar -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR"
+# Read just the sole regular binary; never extract archive paths to disk.
+members="$(tar -tzf "$TMP_DIR/$ASSET")"
+listing="$(tar -tvzf "$TMP_DIR/$ASSET")"
+if [[ "$members" != skilldo || "$listing" != -* ]]; then
+  echo "Unexpected contents in the CLI archive." >&2
+  exit 1
+fi
+refuse_existing_cli
 mkdir -p "$INSTALL_DIR"
-install -m 0755 "$TMP_DIR/skilldo" "$INSTALL_DIR/skilldo"
-"$INSTALL_DIR/skilldo" --version
+INSTALL_DIR="$(cd -P -- "$INSTALL_DIR" && pwd -P)"
+STAGE="$(mktemp -d "$INSTALL_DIR/.skilldo-install.XXXXXXXX")"
+trap 'rm -f -- "$STAGE/skilldo"; rmdir -- "$STAGE" 2>/dev/null || true; rm -rf -- "$TMP_DIR"' EXIT
+tar -xzOf "$TMP_DIR/$ASSET" skilldo > "$STAGE/skilldo"
+test -s "$STAGE/skilldo"
+chmod 0755 "$STAGE/skilldo"
+refuse_existing_cli
+# Using the directory form makes the unchanged basename the exact destination;
+# without -f, a concurrently created command is never replaced.
+ln "$STAGE/skilldo" "$INSTALL_DIR/"
 echo "Installed: $INSTALL_DIR/skilldo"
 case ":$PATH:" in *":$INSTALL_DIR:"*) ;; *) echo "Add $INSTALL_DIR to PATH to run 'skilldo' from any directory." ;; esac

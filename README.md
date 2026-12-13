@@ -37,6 +37,7 @@
 - [Quick Start](#quick-start)
 - [CLI Commands](#cli-commands)
 - [Architecture](#architecture)
+- [Live Development Directories](#live-development-directories)
 - [Cross-device Profiles](#cross-device-profiles)
 - [Supported Tools](#supported-tools)
 - [Build Scripts](#build-scripts)
@@ -190,6 +191,7 @@ All commands support `--json` for agent-friendly structured output and `--yes` t
 | `skilldo github token-validate` | Validate the stored token |
 | `skilldo update --skill <name> [--yes]` | Update from source (auto git pull) |
 | `skilldo track-local --skill <name> --path <dir> [--yes]` | Track a validated local Skill directory; preserve old Git provenance without performing Git operations |
+| `skilldo link-local [--skill <name>] --path <dir> [--yes]` | Make the central entry a live link to an external development directory (no copying) |
 | `skilldo update --all [--yes]` | Update all git-managed skills |
 | `skilldo delete --skill <name> [--yes]` | Delete skill and all targets |
 | `skilldo push --skill <name> [-m "msg"]` | Commit & push git-managed skill |
@@ -235,6 +237,30 @@ All commands support `--json` for agent-friendly structured output and `--yes` t
 - **Three front-ends** share one `core/` engine and one SQLite database
 - CLI and GUI state stay in sync automatically
 - Agents discover `skilldo` via `SKILL.md` in their skill directories
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+## Live Development Directories
+
+By default `install --url <local-path>` **copies** a directory into the Central Repo, so later edits in the original folder do not propagate. Use `link-local` when the folder you develop in should stay the single source of truth:
+
+```bash
+# One-time registration. The central entry becomes a junction (Windows) or symlink (macOS/Linux).
+skilldo link-local --skill my-skill --path D:\dev\my-skill --yes
+
+# Distribute to a tool. Targets that already exist keep working without being rebuilt.
+skilldo sync --skill my-skill --tool claude_code
+```
+
+```
+D:\dev\my-skill  ──live link──▶  ~/.skillshub/my-skill  ──junction──▶  ~/.claude/skills/my-skill
+```
+
+- Editing the development directory is visible through the central path and every synced agent **immediately**, with no `update` or `sync` step. The chain resolves to the same file, so an edit made from an agent side is visible in the development directory too.
+- `update --skill` is a no-op for linked skills; it will never replace the link with a stale copy. `update --all` still refreshes git-managed skills only.
+- `delete` removes only the links. Your development directory is never deleted.
+- Converting a skill that already has a materialised central copy keeps it as a `.skilldo-old-link-*` sibling instead of deleting it.
+- The source must contain `SKILL.md` and live outside the Central Repo. Link creation must succeed: a silent copy fallback is refused, because a copy would stop edits from propagating.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -390,6 +416,7 @@ See [open issues](https://github.com/yancongya/skilldo/issues) for the full list
 ## FAQ
 
 - **Where do skills live?** The Central Repo defaults to `~/.skillshub` and is configurable in Settings.
+- **Can I keep developing a skill in its own folder?** Yes — `skilldo link-local --skill <name> --path <dir> --yes` makes the Central Repo entry a live link to that folder, so edits reach every synced agent immediately (see [Live Development Directories](#live-development-directories)). A plain `install --url <local-path>` copies instead, and `track-local` still needs `update --skill` after each edit.
 - **What are tags for?** Tags only help you find and organize skills; they do not change a skill's sync directory or which tools can use it.
 - **What is project-level sync?** A shared skill is still stored once in the Central Repo; the project directory is just a sync target. Project-owned skills should be committed directly to the parent project's Git repo. The cross-device Profile stores only the repo URL, branch/revision, and repo-relative paths — never another computer's absolute project path.
 - **Why is Cursor forced to Copy?** Cursor does not currently support symlink/junction skill directories, so syncing to Cursor always uses directory copy.

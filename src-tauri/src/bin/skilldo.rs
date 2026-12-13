@@ -1,3 +1,3 @@
-fn main() {
-    app_lib::cli::run();
+fn main() -> std::process::ExitCode {
+    app_lib::cli::run()
 }

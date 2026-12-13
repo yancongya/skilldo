@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 
@@ -391,6 +392,124 @@ pub fn copy_dir_recursive(source: &Path, target: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Result of linking a central skill directory to an external development
+/// directory. `linked == false` means the link was already correct (no-op).
+#[derive(Clone, Debug)]
+pub struct LinkCentralOutcome {
+    pub linked: bool,
+    pub backup_path: Option<PathBuf>,
+    pub mode: SyncMode,
+}
+
+static LINK_BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_backup_name() -> String {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or_default();
+    let seq = LINK_BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!(".skilldo-old-link-{millis}-{seq}")
+}
+
+/// Make `central_path` a live link to an external, authoritative developer
+/// directory instead of a copied central snapshot.
+///
+/// Editing `source` afterwards is immediately visible through `central_path`
+/// and through every agent junction that already points at it. This function
+/// never deletes real skill content: an existing materialised directory is
+/// renamed to a backup sibling, and a failed link falls back to restoring it.
+pub fn link_central_to_source(source: &Path, central_path: &Path) -> Result<LinkCentralOutcome> {
+    if !source.is_dir() {
+        anyhow::bail!("link source is not a directory: {:?}", source);
+    }
+    let parent = central_path
+        .parent()
+        .context("central skill path has no parent directory")?;
+    ensure_parent_dir(central_path)?;
+
+    // A link into the central repository itself would be a cycle (or would
+    // silently discard the developer's working copy).
+    let source_real = source
+        .canonicalize()
+        .with_context(|| format!("canonicalize link source {:?}", source))?;
+    let parent_real = parent
+        .canonicalize()
+        .with_context(|| format!("canonicalize central parent {:?}", parent))?;
+    if source_real.starts_with(&parent_real) {
+        anyhow::bail!(
+            "the development directory must live outside the central repository: {:?}",
+            source
+        );
+    }
+
+    if std::fs::symlink_metadata(central_path).is_ok() {
+        if is_same_link(central_path, source) {
+            return Ok(LinkCentralOutcome {
+                linked: false,
+                backup_path: None,
+                mode: link_mode_at(central_path).unwrap_or(SyncMode::Symlink),
+            });
+        }
+        if link_mode_at(central_path).is_some() {
+            // Re-pointing an existing link must remove only the link itself.
+            remove_path_any(central_path)
+                .with_context(|| format!("remove old central link {:?}", central_path))?;
+        } else {
+            // A real directory may contain edits nobody else has. Keep it.
+            let backup = parent.join(unique_backup_name());
+            std::fs::rename(central_path, &backup)
+                .with_context(|| format!("back up central directory to {:?}", backup))?;
+            return create_central_link(source, central_path, Some(backup));
+        }
+    }
+
+    create_central_link(source, central_path, None)
+}
+
+fn create_central_link(
+    source: &Path,
+    central_path: &Path,
+    backup: Option<PathBuf>,
+) -> Result<LinkCentralOutcome> {
+    let outcome = sync_dir_hybrid(source, central_path)
+        .map_err(|err| restore_central_link(central_path, backup.as_deref(), err))?;
+
+    // A plain copy would defeat the whole point: the developer's later edits
+    // would never reach the agents. Roll back and tell the caller instead of
+    // silently degrading like a normal target sync does.
+    if matches!(outcome.mode_used, SyncMode::Copy) {
+        let err = anyhow::anyhow!(
+            "could not create a live link for {:?}; refusing a copy fallback because edits would stop propagating",
+            central_path
+        );
+        return Err(restore_central_link(central_path, backup.as_deref(), err));
+    }
+
+    Ok(LinkCentralOutcome {
+        linked: true,
+        backup_path: backup,
+        mode: outcome.mode_used,
+    })
+}
+
+fn restore_central_link(
+    central_path: &Path,
+    backup: Option<&Path>,
+    err: anyhow::Error,
+) -> anyhow::Error {
+    let _ = remove_path_any(central_path);
+    if let Some(saved) = backup {
+        if let Err(restore_err) = std::fs::rename(saved, central_path) {
+            return err.context(format!(
+                "restore from {:?} also failed: {}",
+                saved, restore_err
+            ));
+        }
+    }
+    err
 }
 
 #[cfg(test)]

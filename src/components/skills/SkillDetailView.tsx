@@ -501,7 +501,8 @@ const SkillDetailView = ({
     ? GitBranch
     : Folder
   const originValue = skill.origin_manual_override ? (skill.source_origin ?? 'local') : 'auto'
-  const canUpdate = skill.update_strategy === 'git_pull' || skill.update_strategy === 'provider_refresh' || skill.update_strategy === 'local_copy' || skill.update_strategy === 'package_refresh'
+  const canUpdate = skill.source_type === 'local' ||
+    (skill.source_type === 'git' && skill.update_strategy === 'git_pull')
   const canPublish = skill.publish_strategy === 'git_push'
 
   return (
